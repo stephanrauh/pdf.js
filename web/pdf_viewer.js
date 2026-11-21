@@ -816,6 +816,10 @@ class PDFViewer {
             // #3140 end of modification by ngx-extended-pdf-viewer
             this.#fitBookIntoContainer(page1.clientWidth);
             this.pageFlip.loadFromHTML(this.container.querySelectorAll(".page"));
+            // #3316 modified by ngx-extended-pdf-viewer
+            this.#fitBookWrapper();
+            this.pageFlip.on("changeOrientation", () => this.#fitBookWrapper());
+            // #3316 end of modification by ngx-extended-pdf-viewer
             // triggered by page turning
             this.pageFlip.on("flip", e => {
               if (this._currentPageNumber !== e.data + 1) {
@@ -2540,6 +2544,8 @@ class PDFViewer {
         // #194 end of modification by ngx-extended-pdf-viewer
       } else if (this._scrollMode === ScrollMode.HORIZONTAL) {
         [hPadding, vPadding] = [vPadding, hPadding]; // Swap the padding values.
+      } else if (this.pageViewMode === "book") {
+        vPadding = this.#verticalPadding(currentPage); // #3316 modified by ngx-extended-pdf-viewer
       }
       let pageWidthScale =
         (((this.#availableWidth - hPadding) / currentPage.width) * // #3294 modified by ngx-extended-pdf-viewer
@@ -2960,12 +2966,13 @@ class PDFViewer {
             this.pageFlip.render.setting.width = width;
             this.pageFlip.render.setting.height = height;
             this.pageFlip.render.update();
+            this.#fitBookWrapper(); // #3316 modified by ngx-extended-pdf-viewer
           }
           // #3140 modified by ngx-extended-pdf-viewer
           // When zoomed in beyond the page-fit scale, disable drag-to-flip
           // so the user can pan the zoomed content instead.
           let hPadding = SCROLLBAR_PADDING,
-            vPadding = VERTICAL_PADDING;
+            vPadding = this.#verticalPadding(page); // #3316 modified by ngx-extended-pdf-viewer: the same page-fit as #setScale
           if (this.removePageBorders) {
             hPadding = vPadding = 0;
           }
@@ -3025,6 +3032,47 @@ class PDFViewer {
     return isBook ? this.container.parentElement.clientWidth : this.container.clientWidth;
   }
   // end of modification by ngx-extended-pdf-viewer
+
+  // #3316 modified by ngx-extended-pdf-viewer
+  /**
+   * page-flip gives its wrapper the height of the book as a percentage of the
+   * width, assuming the book is exactly two pages wide. Our book is wider (see
+   * `#bookWidth`), so the wrapper was taller than the book and the container
+   * got a vertical scrollbar. The wrapper takes the height of the book instead.
+   */
+  #fitBookWrapper() {
+    const block = this._pages[0]?.div?.parentElement;
+    const wrapper = block?.parentElement;
+    if (block?.classList.contains("stf__block") && wrapper?.classList.contains("stf__wrapper")) {
+      wrapper.style.paddingBottom = `${block.offsetHeight}px`;
+    }
+  }
+
+  /**
+   * The vertical space a page needs on top of its content. `VERTICAL_PADDING`
+   * ignores the page border, which is fine while the pages scroll. But a book
+   * that is taller than the container gets a vertical scrollbar, and depending
+   * on whether page-flip lays out the book before or after the scrollbar
+   * appears, the pages end up shifted by the width of the scrollbar. So in book
+   * mode, "page-fit" and "page-height" leave room for the border (9px, or 1px
+   * in forced-colors mode) and the top margin of the page.
+   */
+  #verticalPadding(pageView) {
+    if (this.removePageBorders) {
+      return 0;
+    }
+    if (this.pageViewMode !== "book" || !pageView?.div?.isConnected) {
+      return VERTICAL_PADDING;
+    }
+    const style = getComputedStyle(pageView.div);
+    const decoration =
+      (parseFloat(style.marginTop) || 0) +
+      (parseFloat(style.borderTopWidth) || 0) +
+      (parseFloat(style.borderBottomWidth) || 0);
+    // one more pixel for rounding the page size
+    return Math.max(VERTICAL_PADDING, Math.ceil(decoration) + 1);
+  }
+  // #3316 end of modification by ngx-extended-pdf-viewer
 
   // #3140 modified by ngx-extended-pdf-viewer
   set enableFlipByDrag(value) {
