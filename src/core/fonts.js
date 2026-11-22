@@ -59,6 +59,10 @@ import {
   getSupplementalGlyphMapForCalibri,
   getSupplementalGlyphMapForTrebuchetMS,
 } from "./standard_fonts.js";
+import {
+  getTrickyFontName,
+  getTrickyFontNameFromTables,
+} from "./tricky_fonts.js";
 import { IdentityToUnicodeMap, ToUnicodeMap } from "./to_unicode_map.js";
 import { CFFFont } from "./cff_font.js";
 import { CharCodeMap } from "./char_code_map.js";
@@ -2377,7 +2381,8 @@ class Font {
       const missingGlyphs = new Uint8Array(numGlyphs);
       // Compute all offsets before choosing the loca format.
       const newOffsets = new Uint32Array(numGlyphsOut + 1);
-      let writeOffset = 0;
+      let writeOffset = 0,
+        isLong = isGlyphLocationsLong;
       for (i = 0; i < numGlyphs; i++) {
         const glyphProfile = droppedGlyphs.has(i)
           ? { length: 0, sizeOfInstructions: 0 }
@@ -2397,6 +2402,8 @@ class Font {
           maxSizeOfInstructions = glyphProfile.sizeOfInstructions;
         }
         writeOffset += newLength;
+        // Short loca offsets require every glyph length to be even.
+        isLong ||= (newLength & 1) !== 0;
         newOffsets[i + 1] = writeOffset;
       }
 
@@ -2423,25 +2430,31 @@ class Font {
         glyf.data = newGlyfData.subarray(0, writeOffset);
       }
 
-      // Short loca offsets must be even and at most 0x1fffe.
-      const isLong =
-        isGlyphLocationsLong ||
-        newOffsets.some(offset => offset > 0x1fffe || offset & 1);
+      // The last offset is the largest, including the duplicated glyph.
+      isLong ||= newOffsets[numGlyphsOut] > 0x1fffe;
       // indexToLocFormat: 0 = short, 1 = long.
       head.data[50] = 0;
       head.data[51] = isLong ? 1 : 0;
 
-      const locaBuilder = new DataBuilder({
-        exactLength: (isLong ? 4 : 2) * newOffsets.length,
-      });
-      for (const offset of newOffsets) {
-        if (isLong) {
-          locaBuilder.setInt32(offset);
-        } else {
-          locaBuilder.setInt16(offset / 2);
+      // Write offsets directly to avoid DataBuilder calls in cold code.
+      const numOffsets = newOffsets.length;
+      const newLocaData = new Uint8Array((isLong ? 4 : 2) * numOffsets);
+      if (isLong) {
+        for (i = 0, j = 0; i < numOffsets; i++, j += 4) {
+          const offset = newOffsets[i];
+          newLocaData[j] = offset >>> 24;
+          newLocaData[j + 1] = offset >> 16;
+          newLocaData[j + 2] = offset >> 8;
+          newLocaData[j + 3] = offset;
+        }
+      } else {
+        for (i = 0, j = 0; i < numOffsets; i++, j += 2) {
+          const offset = newOffsets[i];
+          newLocaData[j] = offset >> 9;
+          newLocaData[j + 1] = offset >> 1;
         }
       }
-      loca.data = locaBuilder.data;
+      loca.data = newLocaData;
 
       return {
         missingGlyphs,
@@ -3021,6 +3034,8 @@ class Font {
     tables.maxp.data[4] = numGlyphsOut >> 8;
     tables.maxp.data[5] = numGlyphsOut & 255;
 
+    // The programs must be checked before being sanitized.
+    const trickyNameFromTables = getTrickyFontNameFromTables(tables);
     const hintsValid = sanitizeTTPrograms(
       tables.fpgm,
       tables.prep,
@@ -3093,10 +3108,18 @@ class Font {
       lineGap: signedInt16(tables.hhea.data[8], tables.hhea.data[9]),
     };
 
-    // PDF FontDescriptor metrics lie -- using data from actual font.
-    this.ascent = metricsOverride.ascent / metricsOverride.unitsPerEm;
-    this.descent = metricsOverride.descent / metricsOverride.unitsPerEm;
-    this.lineGap = metricsOverride.lineGap / metricsOverride.unitsPerEm;
+    // PDF FontDescriptor metrics lie -- using data from actual font, unless
+    // they're obviously wrong.
+    const { unitsPerEm, ascent, descent, lineGap } = metricsOverride;
+    // Four ems leaves room for unusually tall fonts while filtering out
+    // implausible heights that would misplace text layer spans.
+    if (ascent > 0 && descent <= 0 && ascent - descent <= 4 * unitsPerEm) {
+      this.ascent = ascent / unitsPerEm;
+      this.descent = descent / unitsPerEm;
+      this.lineGap = lineGap / unitsPerEm;
+    } else {
+      this.lineGap = 0;
+    }
 
     if (this.cssFontInfo?.lineHeight) {
       this.lineHeight = this.cssFontInfo.metrics.lineHeight;
@@ -3332,25 +3355,34 @@ class Font {
       }
     }
 
-    // Re-creating 'name' table
-    if (!tables.name) {
-      tables.name = {
-        tag: "name",
-        data: createNameTable(this.name),
-      };
-    } else {
-      // ... using existing 'name' table as prototype
-      const [namePrototype, nameRecords] = readNameTable(tables.name);
+    // Use the original name table as a prototype when rebuilding it.
+    const [namePrototype, nameRecords] = tables.name
+      ? readNameTable(tables.name)
+      : [[[], []], null];
+    const [macNames, windowsNames] = namePrototype;
 
-      tables.name.data = createNameTable(name, namePrototype);
-      this.psName = namePrototype[0][6] || null;
+    // OTS needs a recognized Macintosh family name to preserve the glyph
+    // bounds of tricky fonts (issue 22550).
+    if ((tables.fpgm || tables.prep) && !getTrickyFontName(macNames[1])) {
+      const familyName =
+        getTrickyFontName(windowsNames[1]) ??
+        getTrickyFontName(name) ??
+        trickyNameFromTables;
+      if (familyName) {
+        macNames[1] = familyName;
+      }
+    }
 
+    const nameData = createNameTable(name, namePrototype);
+    if (tables.name) {
+      this.psName = macNames[6] || null;
       if (!properties.composite) {
         // For TrueType fonts that do not include `ToUnicode` or `Encoding`
         // data, attempt to use the name-table to improve text selection.
         adjustTrueTypeToUnicode(properties, this.isSymbolicFont, nameRecords);
       }
     }
+    tables.name = { tag: "name", data: nameData };
 
     const builder = new OpenTypeFileBuilder(header.version);
     for (const tableTag in tables) {
@@ -3918,4 +3950,4 @@ class ErrorFont {
   }
 }
 
-export { ErrorFont, Font };
+export { createCmapTable, createNameTable, createPostTable, ErrorFont, Font };

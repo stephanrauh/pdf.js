@@ -71,6 +71,10 @@ import { XfaLayerBuilder } from "./xfa_layer_builder.js";
  * @property {number} [textLayerMode] - Controls if the text layer used for
  *   selection and searching is created. The constants from {TextLayerMode}
  *   should be used. The default value is `TextLayerMode.ENABLE`.
+ * @property {number} [newTextLayerMode] - Controls if the text layer uses fonts
+ *   with the advances of the PDF fonts: 1 to enable, 2 to enable with fonts
+ *   drawing their glyph boxes (debugging), anything else to disable.
+ *   The default value is `0`.
  * @property {number} [annotationMode] - Controls if the annotation layer is
  *   created, and if interactive form elements or `AnnotationStorage`-data are
  *   being rendered. The constants from {@link AnnotationMode} should be used;
@@ -137,6 +141,8 @@ class PDFPageView extends BasePDFPageView {
 
   #hasRestrictedScaling = false;
 
+  #newTextLayerMode = 0;
+
   #isEditing = false;
 
   #layerProperties = null;
@@ -194,6 +200,7 @@ class PDFPageView extends BasePDFPageView {
     this.capCanvasAreaFactor =
       options.capCanvasAreaFactor ?? AppOptions.get("capCanvasAreaFactor");
     this.#enableAutoLinking = options.enableAutoLinking !== false;
+    this.#newTextLayerMode = options.newTextLayerMode ?? 0;
     this.#commentManager = options.commentManager || null;
 
     this.l10n = options.l10n;
@@ -1041,6 +1048,7 @@ class PDFPageView extends BasePDFPageView {
         accessibilityManager: this._accessibilityManager,
         enablePermissions:
           this.#textLayerMode === TextLayerMode.ENABLE_PERMISSIONS,
+        newTextLayerMode: this.#newTextLayerMode,
         onAppend: textLayerDiv => {
           // Pause translation when inserting the textLayer in the DOM.
           this.l10n.pause();
@@ -1101,12 +1109,15 @@ class PDFPageView extends BasePDFPageView {
     canvas.setAttribute("role", "presentation");
 
     this.#hasRestrictedScaling = this.#needsRestrictedScaling;
-    const sfx = this.#sfx;
-    const sfy = this.#sfy;
-
     // modified by ngx-extended-pdf-viewer #387, #1095
-    let canvasWidth = floorToDivide(width * outputScale.sx, sfx[0]);
-    let canvasHeight = floorToDivide(height * outputScale.sy, sfy[0]);
+    let canvasWidth = floorToDivide(
+      calcRound(width * outputScale.sx),
+      this.#sfx[0]
+    );
+    let canvasHeight = floorToDivide(
+      calcRound(height * outputScale.sy),
+      this.#sfy[0]
+    );
     const divisor = await MaxCanvasSize.reduceToMaxCanvasSize(canvasWidth, canvasHeight);
     if (divisor > 1) {
       canvasWidth /= divisor;
@@ -1118,12 +1129,13 @@ class PDFPageView extends BasePDFPageView {
     }
     canvas.width = canvasWidth;
     canvas.height = canvasHeight;
-
     // end of modification
-    const pageWidth = floorToDivide(calcRound(width), sfx[1]);
-    const pageHeight = floorToDivide(calcRound(height), sfy[1]);
-    outputScale.sx = canvasWidth / pageWidth;
-    outputScale.sy = canvasHeight / pageHeight;
+
+    // Fit the full viewport into the rounded canvas and preserve the sizing
+    // scale for redraws.
+    const sx = canvas.width / width;
+    const sy = canvas.height / height;
+    const transform = sx !== 1 || sy !== 1 ? [sx, 0, 0, sy, 0, 0] : null;
 
     const recordBBoxes =
       this.enableOptimizedPartialRendering &&
@@ -1133,10 +1145,6 @@ class PDFPageView extends BasePDFPageView {
     const recordImages =
       this.imagesRightClickMinSize !== -1 && !this.imageCoordinates;
 
-    // Rendering area
-    const transform = outputScale.scaled
-      ? [outputScale.sx, 0, 0, outputScale.sy, 0, 0]
-      : null;
     // #3131 modified by ngx-extended-pdf-viewer
     // Capture a reference to the canvas from this draw() call so that the
     // onCancel callback can verify it is still the current canvas before

@@ -58,7 +58,6 @@ import {
   isKnownFontName,
 } from "./standard_fonts.js";
 import { getTilingPatternIR, Pattern } from "./pattern.js";
-import { getXfaFontDict, getXfaFontName } from "./xfa_fonts.js";
 import {
   IDENTITY_MATRIX,
   isNumberArray,
@@ -688,7 +687,7 @@ class PartialEvaluator {
     // Inlining small images into the queue as RGB data
     if (isInline && w + h < SMALL_IMAGE_DIMENSIONS && !hasMask) {
       try {
-        const imageObj = new PDFImage({
+        const imageObj = await PDFImage.buildImage({
           xref: this.xref,
           res: resources,
           image,
@@ -850,8 +849,8 @@ class PartialEvaluator {
     }
   }
 
-  #createTransferMap(fn) {
-    const transferFn = this._pdfFunctionFactory.create(fn),
+  async #createTransferMap(fn) {
+    const transferFn = await this._pdfFunctionFactory.create(fn),
       tmp = new Float32Array(1);
     return Uint8Array.from({ length: 256 }, (_, i) => {
       tmp[0] = i / 255;
@@ -860,7 +859,7 @@ class PartialEvaluator {
     });
   }
 
-  handleSMask(
+  async handleSMask(
     smask,
     resources,
     operatorList,
@@ -879,7 +878,7 @@ class PartialEvaluator {
     // we will build a map of integer values in range 0..255 to be fast.
     const transferObj = smask.get("TR");
     if (isPDFFunction(transferObj)) {
-      smaskOptions.transferMap = this.#createTransferMap(transferObj);
+      smaskOptions.transferMap = await this.#createTransferMap(transferObj);
     }
 
     return this.buildFormXObject(
@@ -894,7 +893,7 @@ class PartialEvaluator {
     );
   }
 
-  handleTransferFunction(tr) {
+  async handleTransferFunction(tr) {
     let transferArray;
     if (Array.isArray(tr)) {
       // If all entries in the array are the same, we can just use one of them.
@@ -919,7 +918,7 @@ class PartialEvaluator {
       } else if (!isPDFFunction(transferObj)) {
         return null; // Not a valid transfer function object.
       }
-      transferMaps.push(this.#createTransferMap(transferObj));
+      transferMaps.push(await this.#createTransferMap(transferObj));
       numEffectfulFns++;
     }
 
@@ -1165,7 +1164,7 @@ class PartialEvaluator {
           // /Default (and /Identity) means "no transfer function" here, which
           // clears any filter previously set on the display side (issue 21406).
           // `handleTransferFunction` returns `null` for those names.
-          const transferMaps = this.handleTransferFunction(value);
+          const transferMaps = await this.handleTransferFunction(value);
           gStateObj.push(["TR", transferMaps]);
           break;
         }
@@ -1474,7 +1473,6 @@ class PartialEvaluator {
       pdfFunctionFactory: this._pdfFunctionFactory,
       globalColorSpaceCache: this.globalColorSpaceCache,
       localColorSpaceCache,
-      asyncIfNotCached: true,
     });
   }
 
@@ -1493,7 +1491,7 @@ class PartialEvaluator {
     }
   }
 
-  parseShading({
+  async parseShading({
     shading,
     resources,
     localColorSpaceCache,
@@ -1508,7 +1506,7 @@ class PartialEvaluator {
     let patternIR;
 
     try {
-      const shadingFill = Pattern.parseShading(
+      const shadingFill = await Pattern.parseShading(
         shading,
         this.xref,
         resources,
@@ -1545,7 +1543,7 @@ class PartialEvaluator {
     return id;
   }
 
-  handleColorN(
+  async handleColorN(
     operatorList,
     fn,
     args,
@@ -1603,7 +1601,7 @@ class PartialEvaluator {
           );
         } else if (typeNum === PatternType.SHADING) {
           const shading = dict.get("Shading");
-          const objId = this.parseShading({
+          const objId = await this.parseShading({
             shading,
             resources,
             localColorSpaceCache,
@@ -1676,7 +1674,7 @@ class PartialEvaluator {
     const timeSlotManager = new TimeSlotManager();
     let markedContentLevel = 0;
 
-    function closePendingRestoreOPS(argument) {
+    function closePendingRestoreOPS() {
       for (let i = 0, ii = preprocessor.savedStatesDepth; i < ii; i++) {
         operatorList.addOp(OPS.restore, []);
       }
@@ -1709,13 +1707,19 @@ class PartialEvaluator {
         // in |null| as the initial value (see the comment on
         // EvaluatorPreprocessor_read() for why).
         operation.args = null;
+        const savedStatesDepth = preprocessor.savedStatesDepth;
         if (!preprocessor.read(operation)) {
           break;
         }
-        let args = operation.args;
-        let fn = operation.fn;
+        let { args, fn } = operation;
 
         switch (fn | 0) {
+          case OPS.restore:
+            if (savedStatesDepth === 0) {
+              // Preserve the enclosing form or annotation state.
+              continue;
+            }
+            break;
           case OPS.paintXObject:
             // eagerly compile XForm objects
             isValidName = args[0] instanceof Name;
@@ -2105,18 +2109,21 @@ class PartialEvaluator {
               }
               throw reason;
             }
-            const patternId = self.parseShading({
-              shading,
-              resources,
-              localColorSpaceCache,
-              localShadingPatternCache,
-            });
-            if (!patternId) {
-              continue;
-            }
-            args = [patternId];
-            fn = OPS.shadingFill;
-            break;
+            next(
+              self
+                .parseShading({
+                  shading,
+                  resources,
+                  localColorSpaceCache,
+                  localShadingPatternCache,
+                })
+                .then(patternId => {
+                  if (patternId) {
+                    operatorList.addOp(OPS.shadingFill, [patternId]);
+                  }
+                })
+            );
+            return;
           case OPS.setGState:
             isValidName = args[0] instanceof Name;
             name = args[0].name;
@@ -2365,6 +2372,7 @@ class PartialEvaluator {
     viewBox,
     lang = null,
     disableNormalization = false,
+    textLayerFonts = null,
     keepWhiteSpace = false,
     prevRefs = null,
     intersector = null,
@@ -2617,6 +2625,7 @@ class PartialEvaluator {
           style.fontSubstitution = font.systemFontInfo.css;
           style.fontSubstitutionLoadedName = font.systemFontInfo.loadedName;
         }
+        textLayerFonts?.addFont(loadedName, font);
       }
       textContentItem.fontName = loadedName;
 
@@ -3127,12 +3136,14 @@ class PartialEvaluator {
 
       const glyphs = font.charsToGlyphs(chars);
       const scale = textState.fontMatrix[0] * textState.fontSize;
+      // Converts the glyph widths to 1/1000 em.
+      const advanceScale = Math.abs(textState.fontMatrix[0] * 1000);
 
       for (let i = 0, ii = glyphs.length; i < ii; i++) {
         const glyph = glyphs[i];
         const { category } = glyph;
         const glyphWidth = font.vertical ? glyph.vmetric[0] : glyph.width;
-        const { isInvisibleFormatMark } = category;
+        const { isInvisibleFormatMark, isZeroWidthDiacritic } = category;
 
         if (isInvisibleFormatMark && !glyphWidth) {
           continue;
@@ -3151,6 +3162,11 @@ class PartialEvaluator {
           // it will be done (if required) in next call to
           // compareWithLastPosition.
           // This way we can merge real spaces and spaces due to cursor moves.
+          textLayerFonts?.addGlyph(
+            font,
+            " ",
+            Math.abs(glyphWidth) * advanceScale
+          );
           if (!font.vertical) {
             charSpacing += scaledDim;
             textState.translateTextMatrix(
@@ -3165,10 +3181,7 @@ class PartialEvaluator {
           continue;
         }
 
-        if (
-          !category.isZeroWidthDiacritic &&
-          !compareWithLastPosition(scaledDim)
-        ) {
+        if (!isZeroWidthDiacritic && !compareWithLastPosition(scaledDim)) {
           // The glyph is not in page so just skip it but move the cursor.
           if (!font.vertical) {
             textState.translateTextMatrix(scaledDim * textState.textHScale, 0);
@@ -3181,7 +3194,7 @@ class PartialEvaluator {
         // Must be called after compareWithLastPosition because
         // the textContentItem could have been flushed.
         const textChunk = ensureTextContentItem();
-        if (category.isZeroWidthDiacritic) {
+        if (isZeroWidthDiacritic) {
           scaledDim = 0;
         }
 
@@ -3223,11 +3236,17 @@ class PartialEvaluator {
             intersector?.addExtraChar(" ");
           }
 
+          const unicode = disableNormalization
+            ? glyphUnicode
+            : glyph.normalizedUnicode;
           if (!intersector) {
-            textChunk.str.push(
-              disableNormalization ? glyphUnicode : glyph.normalizedUnicode
-            );
+            textChunk.str.push(unicode);
           }
+          textLayerFonts?.addGlyph(
+            font,
+            unicode,
+            isZeroWidthDiacritic ? 0 : Math.abs(glyphWidth) * advanceScale
+          );
         }
 
         if (charSpacing) {
@@ -3272,6 +3291,14 @@ class PartialEvaluator {
           resetLastChars();
           textContentItem.str.push(" ");
           lastFakeSpaceExtraCharId = intersector?.addExtraChar(" ") ?? -1;
+          if (textLayerFonts && !textContentItem.vertical) {
+            const [, , c, d] = textContentItem.transform;
+            textLayerFonts.addSpaceGap(
+              textContentItem.fontName,
+              (1000 * Math.abs(width) * textContentItem.textAdvanceScale) /
+                Math.hypot(c, d)
+            );
+          }
         }
         return false;
       }
@@ -3642,6 +3669,7 @@ class PartialEvaluator {
                     viewBox,
                     lang,
                     disableNormalization,
+                    textLayerFonts,
                     keepWhiteSpace,
                     prevRefs: seenRefs,
                     markedContentScope: xObjMarkedContentScope,
@@ -4836,6 +4864,9 @@ class PartialEvaluator {
       }
     } else if (cssFontInfo) {
       // We've a missing XFA font.
+      const { getXfaFontDict, getXfaFontName } = await import(
+        /* webpackChunkName: "xfa" */ "./xfa/factory.js"
+      );
       const xfaFont = getXfaFontName(fontName.name);
       if (xfaFont) {
         cssFontInfo.fontFamily = `${cssFontInfo.fontFamily}-PdfJS-XFA`;

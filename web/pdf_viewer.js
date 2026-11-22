@@ -113,6 +113,10 @@ function isValidAnnotationEditorMode(mode) {
  * @property {number} [textLayerMode] - Controls if the text layer used for
  *   selection and searching is created. The constants from {TextLayerMode}
  *   should be used. The default value is `TextLayerMode.ENABLE`.
+ * @property {number} [newTextLayerMode] - Controls if the text layer uses fonts
+ *   with the advances of the PDF fonts: 1 to enable, 2 to enable with fonts
+ *   drawing their glyph boxes (debugging), anything else to disable.
+ *   The default value is `0`.
  * @property {number} [annotationMode] - Controls if the annotation layer is
  *   created, and if interactive form elements or `AnnotationStorage`-data are
  *   being rendered. The constants from {@link AnnotationMode} should be used;
@@ -266,6 +270,8 @@ class PDFViewer {
   #enableNewAltTextWhenAddingImage = false;
 
   #enableAutoLinking = true;
+
+  #newTextLayerMode = 0;
 
   #abortSignal = null;
 
@@ -462,6 +468,7 @@ class PDFViewer {
     this.#mlManager = options.mlManager || null;
     this.#supportsPinchToZoom = options.supportsPinchToZoom !== false;
     this.#enableAutoLinking = options.enableAutoLinking !== false;
+    this.#newTextLayerMode = options.newTextLayerMode ?? 0;
     this.#minDurationToUpdateCanvas = options.minDurationToUpdateCanvas ?? 500;
 
     // #3140 modified by ngx-extended-pdf-viewer
@@ -1486,6 +1493,10 @@ class PDFViewer {
               // GeckoView's toolbar sticks out of the editor.
               typeof PDFJSDev === "undefined"
                 ? window.isGECKOVIEW
+                : PDFJSDev.test("GECKOVIEW"),
+              // GeckoView needs unselected signatures as buttons for TalkBack.
+              typeof PDFJSDev === "undefined"
+                ? window.isGECKOVIEW
                 : PDFJSDev.test("GECKOVIEW")
             );
             eventBus.dispatch("annotationeditoruimanager", {
@@ -1550,6 +1561,7 @@ class PDFViewer {
             optionalContentConfigPromise,
             renderingQueue: this.renderingQueue,
             textLayerMode,
+            newTextLayerMode: this.#newTextLayerMode,
             annotationMode,
             imageResourcesPath: this.imageResourcesPath,
             maxCanvasPixels: this.maxCanvasPixels,
@@ -3338,6 +3350,10 @@ class PDFViewer {
    */
   _cancelRendering() {
     for (const pageView of this._pages) {
+      pageView.cancelRendering();
+    }
+    // The deleted pages, kept until the deletion can't be undone anymore.
+    for (const pageView of this.#savedPageViews ?? []) {
       pageView.cancelRendering();
     }
   }

@@ -553,20 +553,19 @@ class DrawingEditor extends AnnotationEditor {
     }
 
     this.#addToDrawLayer();
-    this.#updateBbox(this._drawOutlines.box);
-    // stephanrauh/ngx-extended-pdf-viewer#3280 modified by ngx-extended-pdf-viewer
-    // Undo removed the drawing; #addToDrawLayer recreated it from the
-    // unrotated default properties, while the focus outline already follows
-    // the page rotation. Reapply the rotation so that the drawing doesn't end
-    // up rotated against its outline after rotate page + undo + redo.
-    this.rotate();
-    // stephanrauh/ngx-extended-pdf-viewer#3280 end of modification by ngx-extended-pdf-viewer
-
     if (!this.isAttachedToDOM) {
       // At some point this editor was removed and we're rebuilding it,
       // hence we must add it to its parent.
       this.parent.add(this);
     }
+
+    // Detached drawings don't receive zoom or rotation updates.
+    const bbox = this._drawOutlines.updateParentDimensions(
+      this.parentDimensions,
+      this.parent.scale
+    );
+    this.#updateBbox(bbox ?? this._drawOutlines.box, /* fixPosition = */ false);
+    this.rotate();
   }
 
   setParent(parent) {
@@ -665,11 +664,15 @@ class DrawingEditor extends AnnotationEditor {
     }
   }
 
-  #updateBbox(bbox) {
+  #updateBbox(bbox, fixPosition = true) {
     [this.x, this.y, this.width, this.height] =
       this.#convertToParentSpace(bbox);
     if (this.div) {
-      this.fixAndSetPosition();
+      if (fixPosition) {
+        this.fixAndSetPosition();
+      } else {
+        this.setPosition();
+      }
       this.setDims();
     }
     this._onResized();
@@ -838,7 +841,8 @@ class DrawingEditor extends AnnotationEditor {
       this.parent.scale
     );
     if (bbox) {
-      this.#updateBbox(bbox);
+      // Only the editor padding changes with zoom. The stroke stays put.
+      this.#updateBbox(bbox, /* fixPosition = */ false);
     }
   }
 
