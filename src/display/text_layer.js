@@ -102,7 +102,13 @@ class TextLayer {
   static #canvasCtxFonts = new WeakMap();
 
   // Text layers in the same document share fonts by name.
+  // mozilla/pdf.js#22572 modified by ngx-extended-pdf-viewer
+  // Keyed by the document, not by `document.fonts`: WebKit drops the JS
+  // wrapper of a FontFaceSet nobody else holds and creates a new one on the
+  // next access, so a WeakMap keyed by it silently loses its entry after a GC,
+  // and `cancel()` threw on `fontCache.delete` (Safari only, intermittent).
   static #fontCache = new WeakMap();
+  // mozilla/pdf.js#22572 end of modification by ngx-extended-pdf-viewer
 
   static #minFontSize = null;
 
@@ -264,7 +270,9 @@ class TextLayer {
     this.#capability.reject(abortEx);
 
     const fontSet = this.#ownerDocument.fonts;
-    const fontCache = TextLayer.#fontCache.get(fontSet);
+    // mozilla/pdf.js#22572 modified by ngx-extended-pdf-viewer (see #fontCache)
+    const fontCache = TextLayer.#fontCache.get(this.#ownerDocument);
+    // mozilla/pdf.js#22572 end of modification by ngx-extended-pdf-viewer
     for (const [name, font] of this.#fonts) {
       if (--font.count === 0) {
         fontSet.delete(font.fontFace);
@@ -289,7 +297,9 @@ class TextLayer {
       if (!textLayerFont || this.#fonts.has(textLayerFont.name)) {
         continue;
       }
-      fontCache ??= TextLayer.#fontCache.getOrInsertComputed(fontSet, makeMap);
+      // mozilla/pdf.js#22572 modified by ngx-extended-pdf-viewer
+      fontCache ??= TextLayer.#fontCache.getOrInsertComputed(this.#ownerDocument, makeMap);
+      // mozilla/pdf.js#22572 end of modification by ngx-extended-pdf-viewer
       const { name, data } = textLayerFont;
       const font = fontCache.getOrInsertComputed(name, () => {
         const fontFace = new FontFace(name, data);

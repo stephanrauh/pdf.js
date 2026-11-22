@@ -311,9 +311,6 @@ appConfig: null,
     /* #633 end of modification */
   },
 
-  /**
-  },
-
   _preloadIcons() {
     if (
       typeof PDFJSDev !== "undefined" &&
