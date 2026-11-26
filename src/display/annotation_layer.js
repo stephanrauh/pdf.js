@@ -137,6 +137,37 @@ function getUserEventInfo(event) {
  * @property {Map} [fieldObjects]
  */
 
+// #3318 modified by ngx-extended-pdf-viewer
+// WCAG 1.4.11: user interface components need a contrast of at least 3:1.
+const MIN_MARK_CONTRAST = 3;
+
+function getLuminance(rgb) {
+  const [r, g, b] = Array.from(rgb, c => {
+    c /= 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/**
+ * @param {ArrayLike<number>} color
+ * @param {ArrayLike<number> | null} background - `null` if it's unknown.
+ * @returns {ArrayLike<number>} `color` if it's readable on the background,
+ *   otherwise black or white.
+ */
+function ensureMarkContrast(color, background) {
+  if (!background) {
+    return color;
+  }
+  const backgroundLum = getLuminance(background);
+  const contrast = lum => (Math.max(lum, backgroundLum) + 0.05) / (Math.min(lum, backgroundLum) + 0.05);
+  if (contrast(getLuminance(color)) >= MIN_MARK_CONTRAST) {
+    return color;
+  }
+  return contrast(0) >= contrast(1) ? [0, 0, 0] : [255, 255, 255];
+}
+// #3318 end of modification by ngx-extended-pdf-viewer
+
 class AnnotationElementFactory {
   /**
    * @param {AnnotationElementParameters} parameters
@@ -1072,6 +1103,24 @@ class AnnotationElement {
     element.style.backgroundColor =
       color === null ? "transparent" : Util.makeHexColor(...color);
   }
+
+  // #3318 modified by ngx-extended-pdf-viewer
+  /**
+   * Checkboxes and radio buttons are drawn by CSS, using `currentColor`. Take
+   * the colors from the PDF, so they don't depend on the color scheme of the
+   * operating system, and make sure the mark stands out from what's behind it.
+   * @param {HTMLElement} element
+   */
+  _setMarkColors(element) {
+    const { backgroundColor, defaultAppearanceData, rect } = this.data;
+    if (backgroundColor) {
+      element.style.backgroundColor = Util.makeHexColor(...backgroundColor);
+    }
+    const background = backgroundColor ?? this.parent.getPageColor(rect);
+    const color = ensureMarkContrast(defaultAppearanceData?.fontColor ?? [0, 0, 0], background);
+    element.style.color = Util.makeHexColor(...color);
+  }
+  // #3318 end of modification by ngx-extended-pdf-viewer
 }
 
 class EditorAnnotationElement extends AnnotationElement {
@@ -2290,6 +2339,9 @@ class CheckboxWidgetAnnotationElement extends WidgetAnnotationElement {
       );
     }
 
+    // #3318 modified by ngx-extended-pdf-viewer
+    this._setMarkColors(element);
+    // #3318 end of modification by ngx-extended-pdf-viewer
     this._setDefaultPropertiesFromJS(element);
 
     this.container.append(element);
@@ -2430,6 +2482,9 @@ class RadioButtonWidgetAnnotationElement extends WidgetAnnotationElement {
       );
     }
 
+    // #3318 modified by ngx-extended-pdf-viewer
+    this._setMarkColors(element);
+    // #3318 end of modification by ngx-extended-pdf-viewer
     this._setDefaultPropertiesFromJS(element);
 
     this.container.append(element);
@@ -4328,6 +4383,10 @@ class AnnotationLayer {
 
   #hasAriaAttributesFromStructTree = false;
 
+  // #3318 modified by ngx-extended-pdf-viewer
+  #pagePixels = null;
+  // #3318 end of modification by ngx-extended-pdf-viewer
+
   zIndex = 0;
 
   constructor({
@@ -4365,6 +4424,71 @@ class AnnotationLayer {
       this.popupShow = [];
     }
   }
+
+  // #3318 modified by ngx-extended-pdf-viewer
+  /**
+   * Get the average color the page shows in an area. The result is approximate,
+   * because it's read from a scaled-down copy of the page: reading the pixels
+   * just once is much faster than doing it for every field.
+   * @param {Array<number>} rect - in PDF coordinates.
+   * @returns {Array<number> | null} `null` if the color is unknown.
+   */
+  getPageColor(rect) {
+    const canvas = this.div.closest?.(".page")?.querySelector(".canvasWrapper canvas");
+    if (!canvas?.width || !canvas.height) {
+      return null;
+    }
+    const viewport = this.page.getViewport({
+      scale: 1,
+      rotation: this.viewport.rotation,
+    });
+    if (this.#pagePixels === null) {
+      // Limit the size: some pages (e.g. maps) are huge.
+      const scale = Math.min(1, 2000 / Math.max(viewport.width, viewport.height));
+      const copy = document.createElement("canvas");
+      copy.width = Math.max(1, Math.round(viewport.width * scale));
+      copy.height = Math.max(1, Math.round(viewport.height * scale));
+      const ctx = copy.getContext("2d", {
+        alpha: false,
+        willReadFrequently: true,
+      });
+      try {
+        ctx.drawImage(canvas, 0, 0, copy.width, copy.height);
+        this.#pagePixels = ctx.getImageData(0, 0, copy.width, copy.height);
+      } catch {
+        // The browser refuses to read the pixels.
+        return null;
+      }
+    }
+    const { data, width, height } = this.#pagePixels;
+    const [x1, y1] = viewport.convertToViewportPoint(rect[0], rect[1]);
+    const [x2, y2] = viewport.convertToViewportPoint(rect[2], rect[3]);
+    const toIndex = (value, size, max) => {
+      const index = Math.floor((value / size) * max);
+      return index < 0 ? 0 : Math.min(index, max - 1);
+    };
+    const left = toIndex(Math.min(x1, x2), viewport.width, width);
+    const right = toIndex(Math.max(x1, x2), viewport.width, width);
+    const top = toIndex(Math.min(y1, y2), viewport.height, height);
+    const bottom = toIndex(Math.max(y1, y2), viewport.height, height);
+    // Skip the outer quarter: that's where the page may draw a frame.
+    const dx = Math.floor((right - left) / 4);
+    const dy = Math.floor((bottom - top) / 4);
+
+    const sum = [0, 0, 0];
+    let count = 0;
+    for (let y = top + dy; y <= bottom - dy; y++) {
+      for (let x = left + dx; x <= right - dx; x++) {
+        const offset = 4 * (y * width + x);
+        for (let c = 0; c < 3; c++) {
+          sum[c] += data[offset + c];
+        }
+        count++;
+      }
+    }
+    return sum.map(c => Math.round(c / count));
+  }
+  // #3318 end of modification by ngx-extended-pdf-viewer
 
   hasEditableAnnotations() {
     return this.#editableAnnotations.size > 0;
@@ -4448,6 +4572,11 @@ class AnnotationLayer {
         this._annotationEditorUIManager?.renderAnnotationElement(element);
       }
     }
+
+    // #3318 modified by ngx-extended-pdf-viewer
+    // Not needed any longer: every mark has got its color by now.
+    this.#pagePixels = null;
+    // #3318 end of modification by ngx-extended-pdf-viewer
 
     await this.#addElementsToDOM();
 
