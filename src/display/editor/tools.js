@@ -1183,6 +1183,12 @@ class AnnotationEditorUIManager {
     this.#abortController = null;
     this._signal = null;
 
+    // #3320 modified by ngx-extended-pdf-viewer: the static fields of the
+    // editor classes would keep this viewer in memory
+    for (const editorType of this.#editorTypes ?? []) {
+      editorType._ngxReleaseViewer?.(this._eventBus);
+    }
+
     for (const layer of this.#allLayers.values()) {
       layer.destroy();
     }

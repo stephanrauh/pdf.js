@@ -141,9 +141,17 @@ class AnnotationEditorLayer {
     if (!AnnotationEditorLayer._initialized) {
       AnnotationEditorLayer._initialized = true;
       for (const editorType of editorTypes) {
-        editorType.eventBus = eventBus;
         editorType.initialize(l10n, uiManager);
       }
+    }
+    // #3320 modified by ngx-extended-pdf-viewer: the editor classes outlive
+    // the viewer, so give them the event bus and the l10n of the current
+    // viewer every time. Setting them once pinned the first viewer in memory
+    // and sent the drawing events of later viewers to it.
+    // AnnotationEditorUIManager.destroy() releases them again.
+    AnnotationEditor._l10n = l10n;
+    for (const editorType of editorTypes) {
+      editorType.eventBus = eventBus;
     }
     uiManager.registerEditorTypes(editorTypes);
 
