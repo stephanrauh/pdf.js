@@ -32,6 +32,8 @@ const F32_BBOX_INIT = new Float32Array(BBOX_INIT);
 
 const FONT_IDENTITY_MATRIX = [0.001, 0, 0, 0.001, 0, 0];
 
+const TEXT_CONTENT_CHUNK_SIZE = 100;
+
 // Default CIDFont /DW2: [vertical origin y, vertical displacement y].
 // PDF 1.7, Table 5.14 specifies [880 -1000].
 const DEFAULT_VERTICAL_ORIGIN_Y = 880;
@@ -779,16 +781,25 @@ class Util {
     );
   }
 
-  // Concatenates two transformation matrices together and returns the result.
-  static transform(m1, m2) {
-    return [
-      m1[0] * m2[0] + m1[2] * m2[1],
-      m1[1] * m2[0] + m1[3] * m2[1],
-      m1[0] * m2[2] + m1[2] * m2[3],
-      m1[1] * m2[2] + m1[3] * m2[3],
-      m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
-      m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
-    ];
+  // Concatenates two transformation matrices into an optional result buffer.
+  // The result buffer can also be one of the input matrices.
+  static transform(m1, m2, result) {
+    const a = m1[0] * m2[0] + m1[2] * m2[1];
+    const b = m1[1] * m2[0] + m1[3] * m2[1];
+    const c = m1[0] * m2[2] + m1[2] * m2[3];
+    const d = m1[1] * m2[2] + m1[3] * m2[3];
+    const e = m1[0] * m2[4] + m1[2] * m2[5] + m1[4];
+    const f = m1[1] * m2[4] + m1[3] * m2[5] + m1[5];
+    if (!result) {
+      return [a, b, c, d, e, f];
+    }
+    result[0] = a;
+    result[1] = b;
+    result[2] = c;
+    result[3] = d;
+    result[4] = e;
+    result[5] = f;
+    return result;
   }
 
   // Multiplies m (an array-based transform) by md (a DOMMatrix transform).
@@ -1287,6 +1298,7 @@ export {
   stringToUTF8String,
   stripPath,
   SVG_NS,
+  TEXT_CONTENT_CHUNK_SIZE,
   TextRenderingMode,
   UnknownErrorException,
   unreachable,

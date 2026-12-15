@@ -74,9 +74,8 @@ import {
   LocalTilingPatternCache,
   RegionalImageCache,
 } from "./image_utils.js";
-import { parseMarkedContentProps, textSinkWrapper } from "./evaluator_utils.js";
+import { TextExtraction, TextRuns } from "./text_extraction.js";
 import { BaseStream } from "./base_stream.js";
-import { bidi } from "./bidi.js";
 import { CharCodeMap } from "./char_code_map.js";
 import { ColorSpace } from "./colorspace.js";
 import { ColorSpaceUtils } from "./colorspace_utils.js";
@@ -87,6 +86,7 @@ import { getMetrics } from "./metrics.js";
 import { getUnicodeForGlyph } from "./unicode.js";
 import { Hellbox } from "./hellbox.js";
 import { MurmurHash3_64 } from "../shared/murmurhash3.js";
+import { parseMarkedContentProps } from "./evaluator_utils.js";
 import { PDFImage } from "./image.js";
 import { Stream } from "./stream.js";
 import { stringToPDFString } from "./string_utils.js";
@@ -98,6 +98,7 @@ const DefaultPartialEvaluatorOptions = Object.freeze({
   isImageDecoderSupported: false,
   canvasMaxAreaInBytes: -1,
   fontExtraProperties: false,
+  debugTextLayerFonts: false,
   useSystemFonts: true,
   useWasm: true,
   useWorkerFetch: true,
@@ -123,6 +124,9 @@ const PatternType = {
 // building negatively by forcing all textContent to be handled at once, which
 // could easily end up hurting *overall* performance (e.g. rendering as well).
 const TEXT_CHUNK_BATCH_SIZE = 10;
+
+// The page-space rise offset of the text drawn without Ts.
+const NO_TEXT_RISE = Object.freeze([0, 0]);
 
 const deferred = Promise.resolve();
 
@@ -595,6 +599,7 @@ class PartialEvaluator {
       // for later.
       imgData = await PDFImage.createMask({
         image,
+        imageResizer: this.xref.pdfManager.imageResizer,
         isOffscreenCanvasSupported:
           isOffscreenCanvasSupported && !this.parsingType3Font,
       });
@@ -1022,7 +1027,13 @@ class PartialEvaluator {
     }
 
     state.font = translated.font;
-    translated.send(this.handler);
+    const sent = translated.send(this.handler);
+    if (!operatorList.isStreamingToRenderer) {
+      // For getOperatorList() and in-memory operator lists, finish preparing
+      // the font before creating glyphs so their fontChar and isInFont reflect
+      // any generated fallback.
+      await sent;
+    }
     return translated.loadedName;
   }
 
@@ -1336,6 +1347,10 @@ class PartialEvaluator {
     this.translateFont(preEvaluatedFont, loadedName)
       .then(async translatedFont => {
         const translated = new TranslatedFont({
+          prepareSystemFont: await Hellbox.prepare(
+            { handler: this.handler, options: this.options },
+            translatedFont
+          ),
           loadedName,
           font: translatedFont,
           dict: font,
@@ -1686,6 +1701,14 @@ class PartialEvaluator {
       }
     }
 
+    function setCmykColor(cmyk, fn, args) {
+      const isFill = fn === OPS.setFillCMYKColor;
+      stateManager.state[isFill ? "fillColorSpace" : "strokeColorSpace"] = cmyk;
+      operatorList.addOp(isFill ? OPS.setFillRGBColor : OPS.setStrokeRGBColor, [
+        cmyk.getRgbHex(args, 0),
+      ]);
+    }
+
     return new Promise(function promiseBody(resolve, reject) {
       const next = function (promise) {
         Promise.all([promise, operatorList.ready]).then(function () {
@@ -1979,21 +2002,18 @@ class PartialEvaluator {
             fn = OPS.setStrokeRGBColor;
             break;
           case OPS.setFillCMYKColor:
+          case OPS.setStrokeCMYKColor: {
             if (!isNumberArray(args, null)) {
               continue;
             }
-            stateManager.state.fillColorSpace = ColorSpaceUtils.cmyk;
-            args = [ColorSpaceUtils.cmyk.getRgbHex(args, 0)];
-            fn = OPS.setFillRGBColor;
-            break;
-          case OPS.setStrokeCMYKColor:
-            if (!isNumberArray(args, null)) {
+            const cmyk = ColorSpaceUtils.getCmyk(xref);
+            if (cmyk instanceof ColorSpace) {
+              setCmykColor(cmyk, fn, args);
               continue;
             }
-            stateManager.state.strokeColorSpace = ColorSpaceUtils.cmyk;
-            args = [ColorSpaceUtils.cmyk.getRgbHex(args, 0)];
-            fn = OPS.setStrokeRGBColor;
-            break;
+            next(cmyk.then(colorSpace => setCmykColor(colorSpace, fn, args)));
+            return;
+          }
           case OPS.setFillRGBColor:
             if (!isNumberArray(args, null)) {
               continue;
@@ -2366,16 +2386,14 @@ class PartialEvaluator {
     task,
     resources,
     stateManager = null,
-    includeMarkedContent = false,
+    enableMarkedContent = true,
     sink,
     seenStyles = new Set(),
     viewBox,
     lang = null,
-    disableNormalization = false,
-    textLayerFonts = null,
+    enableNormalization = true,
     keepWhiteSpace = false,
     prevRefs = null,
-    intersector = null,
     markedContentScope = "",
   }) {
     if (stream.isAsync) {
@@ -2384,7 +2402,9 @@ class PartialEvaluator {
         stream = new Stream(bytes, 0, bytes.length, stream.dict);
       }
     }
-    sink ??= textSinkWrapper(null);
+    // E.g. the text of the annotations goes to a plain sink.
+    const textExtraction =
+      sink instanceof TextExtraction ? sink : new TextExtraction(sink ?? null);
 
     const objId = stream.dict?.objId;
     const seenRefs = new RefSet(prevRefs);
@@ -2410,128 +2430,8 @@ class PartialEvaluator {
       styles: Object.create(null),
       lang,
     };
-    const textContentItem = {
-      initialized: false,
-      str: [],
-      totalWidth: 0,
-      totalHeight: 0,
-      width: 0,
-      height: 0,
-      vertical: false,
-      prevTransform: null,
-      prevGlyphWidth: 0,
-      prevTextRise: 0,
-      textAdvanceScale: 0,
-      spaceInFlowMin: 0,
-      spaceInFlowMax: 0,
-      trackingSpaceMin: Infinity,
-      useCharWidthThreshold: false,
-      wideSpaceMax: Infinity,
-      minAdvance: Infinity,
-      pendingSpaceIndex: -1,
-      pendingSpaceAdvance: 0,
-      pendingSpaceExtraCharId: -1,
-      negativeSpaceMax: -Infinity,
-      notASpace: -Infinity,
-      transform: null,
-      fontName: null,
-      hasEOL: false,
-    };
-
-    // Use a circular buffer (length === 2) to save the last chars in the
-    // text stream.
-    // This implementation of the circular buffer is using a fixed array
-    // and the position of the next element:
-    // function addElement(x) {
-    //   buffer[pos] = x;
-    //   pos = (pos + 1) % buffer.length;
-    // }
-    // It's a way faster than:
-    // function addElement(x) {
-    //   buffer.push(x);
-    //   buffer.shift();
-    // }
-    //
-    // It's useful to know when we need to add a whitespace in the
-    // text chunk.
-    const twoLastChars = [" ", " "];
-    let twoLastCharsPos = 0;
-
-    /**
-     * Save the last char.
-     * @param {string} char
-     * @returns {boolean} true when the two last chars before adding the new one
-     * are a non-whitespace followed by a whitespace.
-     */
-    function saveLastChar(char) {
-      const nextPos = (twoLastCharsPos + 1) % 2;
-      const ret =
-        twoLastChars[twoLastCharsPos] !== " " && twoLastChars[nextPos] === " ";
-      twoLastChars[twoLastCharsPos] = char;
-      twoLastCharsPos = nextPos;
-
-      return !keepWhiteSpace && ret;
-    }
-
-    function shouldAddWhitepsace() {
-      return (
-        !keepWhiteSpace &&
-        twoLastChars[twoLastCharsPos] !== " " &&
-        twoLastChars[(twoLastCharsPos + 1) % 2] === " "
-      );
-    }
-
-    function resetLastChars() {
-      twoLastChars[0] = twoLastChars[1] = " ";
-      twoLastCharsPos = 0;
-    }
-
-    // Used in addFakeSpaces.
-
-    // A white <= fontSize * TRACKING_SPACE_FACTOR is a tracking space
-    // so it doesn't count as a space.
-    const TRACKING_SPACE_FACTOR = 0.102;
-
-    // When a white <= fontSize * NOT_A_SPACE_FACTOR, there is no space
-    // even if one is present in the text stream.
-    const NOT_A_SPACE_FACTOR = 0.03;
-
-    // A reported space wider than fontSize * MAX_SPACE_WIDTH_FACTOR is treated
-    // as unreliable metrics, so trackingSpaceMin isn't derived from it.
-    const MAX_SPACE_WIDTH_FACTOR = 1 / 3;
-
-    // A negative white < fontSize * NEGATIVE_SPACE_FACTOR induces
-    // a break (a new chunk of text is created).
-    // It doesn't change anything when the text is copied but
-    // it improves potential mismatch between text layer and canvas.
-    const NEGATIVE_SPACE_FACTOR = -0.2;
-
-    // A white with a width in [trackingSpaceMin; fontSize * MAX_FACTOR] is a
-    // space which will be inserted in the current flow of words.
-    // If the width is outside of this range then the flow is broken
-    // (which means a new span in the text layer).
-    // It's useful to adjust the best as possible the span in the layer
-    // to what is displayed in the canvas.
-    const SPACE_IN_FLOW_MAX_FACTOR = 0.6;
-
-    // When every gap within a run is wider than the space threshold (e.g.
-    // letter-spaced text), the threshold is raised to this multiple of the
-    // smallest gap, capped at fontSize * WIDE_SPACE_MAX_FACTOR, so the gaps
-    // between letters of a single word aren't turned into spaces.
-    const WIDE_SPACE_MULT = 1.3;
-    const WIDE_SPACE_MAX_FACTOR = 0.4;
-
-    // For fonts without usable space metrics (Type3), the space threshold is
-    // derived from the smaller of the adjacent glyph advances instead of the
-    // font size, since the latter is unreliable when the font matrix does the
-    // scaling. A wide glyph mustn't hide the word space before or after it.
-    const CHAR_WIDTH_SPACE_FACTOR = 0.25;
-
-    // If a char is too high/too low compared to the previous we just create
-    // a new chunk.
-    // If the advance isn't in the +/-VERTICAL_SHIFT_RATIO * height range then
-    // a new chunk is created.
-    const VERTICAL_SHIFT_RATIO = 0.25;
+    const textRuns = new TextRuns(item => textContent.items.push(item));
+    const textLayerFonts = textExtraction.fonts;
 
     const self = this;
     const xref = this.xref;
@@ -2544,73 +2444,37 @@ class PartialEvaluator {
 
     const preprocessor = new EvaluatorPreprocessor(stream, xref, stateManager);
 
-    let textState, currentTextState;
-    let lastFakeSpaceExtraCharId = -1;
+    let textState;
+    const textSpaceMatrix = new Float32Array(6);
+    const glyphTransform = new Float32Array(6);
 
-    // For a reflected transform with d > 0, move the origin along the baseline
-    // by the item width, then reverse the baseline direction.
-    function getUnmirroredTransform([a, b, c, d, e, f], width) {
-      if (a * d - b * c >= 0 || d <= 0) {
-        return null;
-      }
-      const scale = width / Math.hypot(a, b);
-      return [-a, -b, c, d, e + a * scale, f + b * scale];
-    }
-
-    function pushWhitespace({
-      width = 0,
-      height = 0,
-      transform = textContentItem.prevTransform,
-      fontName = textContentItem.fontName,
-    }) {
-      intersector?.addExtraChar(" ");
-      if (width) {
-        transform = getUnmirroredTransform(transform, width) || transform;
-      }
-      textContent.items.push({
-        str: " ",
-        dir: "ltr",
-        width,
-        height,
-        transform,
-        fontName,
-        hasEOL: false,
-      });
-    }
-
-    function getCurrentTextTransform() {
-      // 9.4.4 Text Space Details
-      const font = textState.font;
-      const tsm = [
-        textState.fontSize * textState.textHScale,
-        0,
-        0,
-        textState.fontSize,
-        0,
-        textState.textRise,
-      ];
-
+    // The glyph space of a small Type 3 font can be sized by its bbox: the
+    // item height, hence the text layer em, is then the bbox height.
+    function getType3HeightScale() {
+      const { font, fontMatrix, fontSize } = textState;
       if (
         font.isType3Font &&
-        (textState.fontSize <= 1 || font.isCharBBox) &&
-        !isArrayEqual(textState.fontMatrix, FONT_IDENTITY_MATRIX)
+        (fontSize <= 1 || font.isCharBBox) &&
+        !isArrayEqual(fontMatrix, FONT_IDENTITY_MATRIX)
       ) {
         const glyphHeight = font.bbox[3] - font.bbox[1];
         if (glyphHeight > 0) {
-          tsm[3] *= glyphHeight * textState.fontMatrix[3];
+          return glyphHeight * fontMatrix[3];
         }
       }
-
-      return Util.transform(
-        textState.ctm,
-        Util.transform(textState.textMatrix, tsm)
-      );
+      return 1;
     }
 
-    function ensureTextContentItem() {
-      if (textContentItem.initialized) {
-        return textContentItem;
-      }
+    function getCurrentTextTransform(result = new Float32Array(6)) {
+      // 9.4.4 Text Space Details
+      textSpaceMatrix[0] = textState.fontSize * textState.textHScale;
+      textSpaceMatrix[3] = textState.fontSize * getType3HeightScale();
+      textSpaceMatrix[5] = textState.textRise;
+      Util.transform(textState.textMatrix, textSpaceMatrix, result);
+      return Util.transform(textState.ctm, result, result);
+    }
+
+    function ensureTextStyle() {
       const { font, loadedName } = textState;
       if (!seenStyles.has(loadedName)) {
         seenStyles.add(loadedName);
@@ -2625,104 +2489,12 @@ class PartialEvaluator {
           style.fontSubstitution = font.systemFontInfo.css;
           style.fontSubstitutionLoadedName = font.systemFontInfo.loadedName;
         }
-        textLayerFonts?.addFont(loadedName, font);
-      }
-      textContentItem.fontName = loadedName;
-
-      const trm = (textContentItem.transform = getCurrentTextTransform());
-      if (!font.vertical) {
-        textContentItem.width = textContentItem.totalWidth = 0;
-        textContentItem.height = textContentItem.totalHeight = Math.hypot(
-          trm[2],
-          trm[3]
+        textExtraction.addFont(
+          loadedName,
+          font,
+          /* heightScaled = */ getType3HeightScale() !== 1
         );
-        textContentItem.vertical = false;
-      } else {
-        textContentItem.width = textContentItem.totalWidth = Math.hypot(
-          trm[0],
-          trm[1]
-        );
-        textContentItem.height = textContentItem.totalHeight = 0;
-        textContentItem.vertical = true;
       }
-
-      const scaleLineX = Math.hypot(
-        textState.textLineMatrix[0],
-        textState.textLineMatrix[1]
-      );
-      const scaleCtmX = Math.hypot(textState.ctm[0], textState.ctm[1]);
-      textContentItem.textAdvanceScale = scaleCtmX * scaleLineX;
-
-      const { fontSize } = textState;
-
-      let trackingFactor = TRACKING_SPACE_FACTOR;
-      if (!font.isType3Font) {
-        const spaceEm = font.spaceWidth / 1000;
-        if (spaceEm > 0 && spaceEm <= MAX_SPACE_WIDTH_FACTOR) {
-          trackingFactor = Math.max(0.5 * spaceEm, TRACKING_SPACE_FACTOR);
-        }
-      }
-      textContentItem.trackingSpaceMin = fontSize * trackingFactor;
-      textContentItem.useCharWidthThreshold = font.isType3Font;
-      textContentItem.spaceInFlowMin = fontSize * trackingFactor;
-      textContentItem.wideSpaceMax = fontSize * WIDE_SPACE_MAX_FACTOR;
-      resetAdaptiveSpacing();
-      textContentItem.notASpace = fontSize * NOT_A_SPACE_FACTOR;
-      textContentItem.negativeSpaceMax = fontSize * NEGATIVE_SPACE_FACTOR;
-      textContentItem.spaceInFlowMax = fontSize * SPACE_IN_FLOW_MAX_FACTOR;
-      textContentItem.hasEOL = false;
-
-      textContentItem.initialized = true;
-      return textContentItem;
-    }
-
-    function updateAdvanceScale() {
-      if (!textContentItem.initialized) {
-        return;
-      }
-
-      const scaleLineX = Math.hypot(
-        textState.textLineMatrix[0],
-        textState.textLineMatrix[1]
-      );
-      const scaleCtmX = Math.hypot(textState.ctm[0], textState.ctm[1]);
-      const scaleFactor = scaleCtmX * scaleLineX;
-      if (scaleFactor === textContentItem.textAdvanceScale) {
-        return;
-      }
-
-      if (!textContentItem.vertical) {
-        textContentItem.totalWidth +=
-          textContentItem.width * textContentItem.textAdvanceScale;
-        textContentItem.width = 0;
-      } else {
-        textContentItem.totalHeight +=
-          textContentItem.height * textContentItem.textAdvanceScale;
-        textContentItem.height = 0;
-      }
-
-      textContentItem.textAdvanceScale = scaleFactor;
-    }
-
-    function runBidiTransform(textChunk) {
-      let { str, transform } = textChunk;
-      const width = Math.abs(textChunk.totalWidth);
-      const unmirrored =
-        !textChunk.vertical && getUnmirroredTransform(transform, width);
-      if (unmirrored) {
-        str = str.toReversed();
-        transform = unmirrored;
-      }
-      const bidiResult = bidi(str, -1, textChunk.vertical);
-      return {
-        str: bidiResult.str,
-        dir: bidiResult.dir,
-        width,
-        height: Math.abs(textChunk.totalHeight),
-        transform,
-        fontName: textChunk.fontName,
-        hasEOL: textChunk.hasEOL,
-      };
     }
 
     async function handleSetFont(fontName, fontRef) {
@@ -2741,613 +2513,136 @@ class PartialEvaluator {
       textState.fontMatrix = translated.font.fontMatrix || FONT_IDENTITY_MATRIX;
     }
 
-    function applyInverseRotation(x, y, matrix) {
-      const scale = Math.hypot(matrix[0], matrix[1]);
-      return [
-        (matrix[0] * x + matrix[1] * y) / scale,
-        (matrix[2] * x + matrix[3] * y) / scale,
-      ];
+    // Line-positioning operators replace the text position and start a new
+    // spacing measurement, even when the new position is on the same line.
+    function resetTextMatrix() {
+      textState.setTextMatrix(textState.textLineMatrix);
+      textRuns.resetTracking();
     }
 
-    function getTrackingSpaceMin(glyphWidth) {
-      if (textContentItem.useCharWidthThreshold && glyphWidth) {
-        const width = Math.abs(glyphWidth * textState.textHScale);
-        return (
-          Math.sign(textState.fontSize) *
-          Math.min(width, Math.abs(textContentItem.prevGlyphWidth) || width) *
-          CHAR_WIDTH_SPACE_FACTOR
-        );
-      }
-      return textContentItem.trackingSpaceMin;
+    function moveText(x, y) {
+      textState.translateTextLineMatrix(x, y);
+      resetTextMatrix();
     }
 
-    function getSpaceThreshold(trackingSpaceMin) {
-      const { minAdvance, wideSpaceMax } = textContentItem;
-      if (
-        minAdvance > trackingSpaceMin &&
-        minAdvance < WIDE_SPACE_MULT * trackingSpaceMin
-      ) {
-        return Math.min(WIDE_SPACE_MULT * minAdvance, wideSpaceMax);
-      }
-      return trackingSpaceMin;
-    }
-
-    function resetAdaptiveSpacing() {
-      textContentItem.minAdvance = Infinity;
-      textContentItem.pendingSpaceIndex = -1;
-      textContentItem.pendingSpaceAdvance = 0;
-      textContentItem.pendingSpaceExtraCharId = -1;
-    }
-
-    function recordPendingSpace(advance, textOrientation) {
-      if (
-        textContentItem.useCharWidthThreshold ||
-        textContentItem.minAdvance < Infinity
-      ) {
-        return;
-      }
-      textContentItem.pendingSpaceIndex = textContentItem.str.length - 1;
-      textContentItem.pendingSpaceAdvance = textOrientation * advance;
-      textContentItem.pendingSpaceExtraCharId = lastFakeSpaceExtraCharId;
-    }
-
-    function resolvePendingSpace(
-      advance,
-      textOrientation,
-      trackingSpaceMin,
-      spaceThreshold,
-      hasWhitespace
-    ) {
-      if (textContentItem.pendingSpaceIndex < 0) {
-        return;
-      }
-      const { pendingSpaceAdvance } = textContentItem;
-      const forwardAdvance = textOrientation * advance;
-      const baseline = Math.min(pendingSpaceAdvance, forwardAdvance);
-      // An explicit word space isn't evidence of uniform letter spacing.
-      if (
-        !hasWhitespace &&
-        baseline > trackingSpaceMin / WIDE_SPACE_MULT &&
-        forwardAdvance <= spaceThreshold &&
-        pendingSpaceAdvance <= spaceThreshold
-      ) {
-        textContentItem.str.splice(textContentItem.pendingSpaceIndex, 1);
-        if (textContentItem.pendingSpaceExtraCharId >= 0) {
-          intersector?.removeExtraChar(textContentItem.pendingSpaceExtraCharId);
-        }
-      }
-      textContentItem.pendingSpaceIndex = -1;
-      textContentItem.pendingSpaceExtraCharId = -1;
-    }
-
-    function recordMinAdvance(advance, textOrientation, trackingSpaceMin) {
-      if (textContentItem.useCharWidthThreshold) {
-        return;
-      }
-      const forwardAdvance = textOrientation * advance;
-      if (
-        forwardAdvance > trackingSpaceMin &&
-        forwardAdvance < textContentItem.minAdvance
-      ) {
-        textContentItem.minAdvance = forwardAdvance;
+    // Move the cursor along the writing direction.
+    function advanceTextMatrix(distance, vertical) {
+      if (vertical) {
+        textState.translateTextMatrix(0, -distance);
+      } else {
+        textState.translateTextMatrix(distance * textState.textHScale, 0);
       }
     }
 
-    function compareWithLastPosition(glyphWidth) {
-      const currentTransform = getCurrentTextTransform();
-      let posX = currentTransform[4];
-      let posY = currentTransform[5];
-
-      // Check if the glyph is in the viewbox.
-      if (textState.font?.vertical) {
-        if (
-          posX < viewBox[0] ||
-          posX > viewBox[2] ||
-          posY + glyphWidth < viewBox[1] ||
-          posY > viewBox[3]
-        ) {
-          return false;
-        }
-      } else if (
-        posX + glyphWidth < viewBox[0] ||
-        posX > viewBox[2] ||
-        posY < viewBox[1] ||
-        posY > viewBox[3]
-      ) {
-        return false;
+    // The rise offset in page space, the same for all the glyphs of a text.
+    function getTextRiseOffset(transform) {
+      const { fontSize, textRise } = textState;
+      if (!textRise) {
+        return NO_TEXT_RISE;
       }
+      // The transform's y axis is scaled by the Type 3 height scale.
+      const scale = textRise / (fontSize * getType3HeightScale());
+      return [transform[2] * scale, transform[3] * scale];
+    }
 
-      if (!textState.font || !textContentItem.prevTransform) {
-        return true;
-      }
-
-      let lastPosX = textContentItem.prevTransform[4];
-      let lastPosY = textContentItem.prevTransform[5];
-
-      if (lastPosX === posX && lastPosY === posY) {
-        textContentItem.minAdvance = Infinity;
-        return true;
-      }
-
-      let rotate = -1;
-      // Take into account the rotation is the current transform.
-      if (
-        currentTransform[0] &&
-        currentTransform[1] === 0 &&
-        currentTransform[2] === 0
-      ) {
-        rotate = currentTransform[0] > 0 ? 0 : 180;
-      } else if (
-        currentTransform[1] &&
-        currentTransform[0] === 0 &&
-        currentTransform[3] === 0
-      ) {
-        rotate = currentTransform[1] > 0 ? 90 : 270;
-      }
-
-      switch (rotate) {
-        case 0:
-          break;
-        case 90:
-          [posX, posY] = [posY, posX];
-          [lastPosX, lastPosY] = [lastPosY, lastPosX];
-          break;
-        case 180:
-          [posX, posY, lastPosX, lastPosY] = [
-            -posX,
-            -posY,
-            -lastPosX,
-            -lastPosY,
-          ];
-          break;
-        case 270:
-          [posX, posY] = [-posY, -posX];
-          [lastPosX, lastPosY] = [-lastPosY, -lastPosX];
-          break;
-        default:
-          // This is not a 0, 90, 180, 270 rotation so:
-          //  - remove the scale factor from the matrix to get a rotation matrix
-          //  - apply the inverse (which is the transposed) to the positions
-          // and we can then compare positions of the glyphs to detect
-          // a whitespace.
-          [posX, posY] = applyInverseRotation(posX, posY, currentTransform);
-          [lastPosX, lastPosY] = applyInverseRotation(
-            lastPosX,
-            lastPosY,
-            textContentItem.prevTransform
+    function buildTextRun(chars, extraSpacing) {
+      const { font, fontSize, fontMatrix, loadedName } = textState;
+      const { vertical } = font;
+      if (!chars) {
+        // A TJ number moves the cursor without painting a glyph or adding Tc.
+        advanceTextMatrix(extraSpacing, vertical);
+        if (keepWhiteSpace) {
+          // An empty string can be an empty line, e.g. in a multiline field.
+          const transform = getCurrentTextTransform(glyphTransform);
+          textRuns.addEmptyText(
+            transform,
+            getTextRiseOffset(transform),
+            vertical
           );
-      }
-
-      if (textState.font.vertical) {
-        const advanceY = (lastPosY - posY) / textContentItem.textAdvanceScale;
-        const advanceX = posX - lastPosX;
-
-        // When the total height of the current chunk is negative
-        // then we're writing from bottom to top.
-        const textOrientation = Math.sign(
-          textContentItem.height || textContentItem.totalHeight
-        );
-        if (advanceY < textOrientation * textContentItem.negativeSpaceMax) {
-          if (
-            Math.abs(advanceX) >
-            0.5 * textContentItem.width /* not the same column */
-          ) {
-            appendEOL();
-            return true;
-          }
-
-          resetLastChars();
-          flushTextContentItem();
-          return true;
         }
-
-        if (Math.abs(advanceX) > textContentItem.width) {
-          appendEOL();
-          return true;
-        }
-
-        if (advanceY <= textOrientation * textContentItem.notASpace) {
-          // The real spacing between 2 consecutive chars is thin enough to be
-          // considered a non-space.
-          resetLastChars();
-          textContentItem.minAdvance = Infinity;
-        }
-
-        const trackingSpaceMin = getTrackingSpaceMin(glyphWidth);
-        const spaceThreshold = getSpaceThreshold(trackingSpaceMin);
-        const hasWhitespace = shouldAddWhitepsace();
-        resolvePendingSpace(
-          advanceY,
-          textOrientation,
-          trackingSpaceMin,
-          spaceThreshold,
-          hasWhitespace
-        );
-        if (advanceY <= textOrientation * spaceThreshold) {
-          if (shouldAddWhitepsace()) {
-            // The space is very thin, hence it deserves to have its own span in
-            // order to avoid too much shift between the canvas and the text
-            // layer.
-            resetLastChars();
-            flushTextContentItem();
-            pushWhitespace({ height: Math.abs(advanceY) });
-          } else {
-            textContentItem.height += advanceY;
-          }
-        } else if (
-          !addFakeSpaces(
-            advanceY,
-            textContentItem.prevTransform,
-            textOrientation
-          )
-        ) {
-          if (textContentItem.str.length === 0) {
-            resetLastChars();
-            pushWhitespace({ height: Math.abs(advanceY) });
-          } else {
-            textContentItem.height += advanceY;
-            if (!hasWhitespace) {
-              recordPendingSpace(advanceY, textOrientation);
-            }
-          }
-        }
-
-        if (!hasWhitespace) {
-          recordMinAdvance(advanceY, textOrientation, trackingSpaceMin);
-        }
-
-        if (Math.abs(advanceX) > textContentItem.width * VERTICAL_SHIFT_RATIO) {
-          flushTextContentItem();
-        }
-
-        return true;
+        return;
       }
-
-      const advanceX = (posX - lastPosX) / textContentItem.textAdvanceScale;
-      const advanceY = posY - lastPosY;
-
-      // When the total width of the current chunk is negative
-      // then we're writing from right to left.
-      const textOrientation = Math.sign(
-        textContentItem.width || textContentItem.totalWidth
-      );
-      if (advanceX < textOrientation * textContentItem.negativeSpaceMax) {
-        if (
-          Math.abs(advanceY) >
-          0.5 * textContentItem.height /* not the same line */
-        ) {
-          appendEOL();
-          return true;
-        }
-
-        // We're moving back so in case the last char was a whitespace
-        // we cancel it: it doesn't make sense to insert it.
-        resetLastChars();
-        flushTextContentItem();
-        return true;
-      }
-
-      // Compensate for a textRise change (e.g. superscript/subscript dropping
-      // back to baseline): textRise is baked into posY/lastPosY via tsm[5] in
-      // getCurrentTextTransform(), scaled by the Y component of the CTM×TM
-      // product, which equals currentTransform[3] / textState.fontSize.
-      // Without this correction a superscript whose textRise exceeds the line
-      // height triggers a spurious EOL when the rise returns to 0.
-      const textRiseDelta = textState.textRise - textContentItem.prevTextRise;
-      const advanceYCorrected =
-        textRiseDelta === 0
-          ? advanceY
-          : advanceY -
-            (currentTransform[3] / textState.fontSize) * textRiseDelta;
-      if (Math.abs(advanceYCorrected) > textContentItem.height) {
-        appendEOL();
-        return true;
-      }
-
-      if (advanceX <= textOrientation * textContentItem.notASpace) {
-        // The real spacing between 2 consecutive chars is thin enough to be
-        // considered a non-space.
-        resetLastChars();
-        textContentItem.minAdvance = Infinity;
-      }
-
-      const trackingSpaceMin = getTrackingSpaceMin(glyphWidth);
-      const spaceThreshold = getSpaceThreshold(trackingSpaceMin);
-      const hasWhitespace = shouldAddWhitepsace();
-      resolvePendingSpace(
-        advanceX,
-        textOrientation,
-        trackingSpaceMin,
-        spaceThreshold,
-        hasWhitespace
-      );
-      if (advanceX <= textOrientation * spaceThreshold) {
-        if (shouldAddWhitepsace()) {
-          // The space is very thin, hence it deserves to have its own span in
-          // order to avoid too much shift between the canvas and the text
-          // layer.
-          resetLastChars();
-          flushTextContentItem();
-          pushWhitespace({ width: Math.abs(advanceX) });
-        } else {
-          textContentItem.width += advanceX;
-        }
-      } else if (
-        !addFakeSpaces(advanceX, textContentItem.prevTransform, textOrientation)
-      ) {
-        if (textContentItem.str.length === 0) {
-          resetLastChars();
-          pushWhitespace({ width: Math.abs(advanceX) });
-        } else {
-          textContentItem.width += advanceX;
-          if (!hasWhitespace) {
-            recordPendingSpace(advanceX, textOrientation);
-          }
-        }
-      }
-
-      if (!hasWhitespace) {
-        recordMinAdvance(advanceX, textOrientation, trackingSpaceMin);
-      }
-
-      if (Math.abs(advanceY) > textContentItem.height * VERTICAL_SHIFT_RATIO) {
-        flushTextContentItem();
-      }
-
-      return true;
-    }
-
-    function buildTextContentItem({ chars, extraSpacing }) {
-      if (
-        currentTextState !== textState &&
-        (currentTextState.fontSize !== textState.fontSize ||
-          (currentTextState.fontName !== textState.fontName &&
-            (currentTextState.font?.name !== textState.font.name ||
-              currentTextState.font.vertical !== textState.font.vertical)))
-      ) {
-        flushTextContentItem();
-        currentTextState = textState.clone();
-      }
-
-      const font = textState.font;
-      const baseCharSpacing = font.vertical
+      const glyphs = font.charsToGlyphs(chars);
+      const unitScale = fontMatrix[0] * 1000;
+      // A negative font matrix mirrors the glyphs, which then advance against
+      // the text space x axis.
+      const axisSign = !vertical && unitScale < 0 ? -1 : 1;
+      const spaceWidth = font.isType3Font
+        ? null
+        : (vertical ? Math.abs(font.defaultVMetrics[0]) : font.spaceWidth) *
+          unitScale *
+          axisSign;
+      const charSpacing = vertical
         ? -textState.charSpacing
         : textState.charSpacing;
-      if (!chars) {
-        // Just move according to the space we have.
-        const charSpacing = baseCharSpacing + extraSpacing;
-        if (charSpacing) {
-          if (!font.vertical) {
-            textState.translateTextMatrix(
-              charSpacing * textState.textHScale,
-              0
-            );
-          } else {
-            textState.translateTextMatrix(0, -charSpacing);
-          }
-        }
-
-        if (keepWhiteSpace) {
-          compareWithLastPosition(0);
-        }
-
-        return;
-      }
-
-      const glyphs = font.charsToGlyphs(chars);
-      const scale = textState.fontMatrix[0] * textState.fontSize;
-      // Converts the glyph widths to 1/1000 em.
-      const advanceScale = Math.abs(textState.fontMatrix[0] * 1000);
-
+      const wordSpacing = vertical
+        ? -textState.wordSpacing
+        : textState.wordSpacing;
+      const charSpacingUnits = ((1000 * charSpacing) / fontSize) * axisSign;
+      let rise = null;
       for (let i = 0, ii = glyphs.length; i < ii; i++) {
         const glyph = glyphs[i];
-        const { category } = glyph;
-        const glyphWidth = font.vertical ? glyph.vmetric[0] : glyph.width;
-        const { isInvisibleFormatMark, isZeroWidthDiacritic } = category;
-
-        if (isInvisibleFormatMark && !glyphWidth) {
-          continue;
-        }
-        let charSpacing = baseCharSpacing + (i + 1 === ii ? extraSpacing : 0);
-
-        let scaledDim = glyphWidth * scale;
-
-        if (glyph.isSpace) {
-          charSpacing += textState.wordSpacing;
-        }
-
-        if (!keepWhiteSpace && category.isWhitespace) {
-          // Don't push a " " in the textContentItem
-          // (except when it's between two non-spaces chars),
-          // it will be done (if required) in next call to
-          // compareWithLastPosition.
-          // This way we can merge real spaces and spaces due to cursor moves.
-          textLayerFonts?.addGlyph(
-            font,
-            " ",
-            Math.abs(glyphWidth) * advanceScale
-          );
-          if (!font.vertical) {
-            charSpacing += scaledDim;
-            textState.translateTextMatrix(
-              charSpacing * textState.textHScale,
-              0
+        const { isWhitespace, isInvisibleFormatMark } = glyph.category;
+        const advance =
+          (vertical ? -glyph.vmetric[0] : glyph.width) * unitScale;
+        // The generated glyph has a positive extent even if W2 moves the
+        // cursor back up the column. Keep the signed advance for positioning.
+        const extent = vertical ? Math.abs(advance) : advance * axisSign;
+        const spacing =
+          charSpacing +
+          (glyph.isSpace ? wordSpacing : 0) +
+          (i + 1 === ii ? extraSpacing : 0);
+        if (isWhitespace && !keepWhiteSpace) {
+          textLayerFonts?.addGlyph(font, " ", extent);
+          textRuns.addSpace();
+        } else if (!isInvisibleFormatMark) {
+          // TextRuns copies what it keeps from the shared transform.
+          const transform = getCurrentTextTransform(glyphTransform);
+          const x = transform[4],
+            y = transform[5];
+          const endX =
+            x + ((vertical ? -transform[2] : transform[0]) * advance) / 1000;
+          const endY =
+            y + ((vertical ? -transform[3] : transform[1]) * advance) / 1000;
+          const unicode = enableNormalization
+            ? glyph.normalizedUnicode
+            : glyph.unicode;
+          if (
+            unicode &&
+            Math.max(x, endX) >= viewBox[0] &&
+            Math.min(x, endX) <= viewBox[2] &&
+            Math.max(y, endY) >= viewBox[1] &&
+            Math.min(y, endY) <= viewBox[3]
+          ) {
+            ensureTextStyle();
+            rise ??= getTextRiseOffset(transform);
+            if (axisSign < 0) {
+              transform[0] = -transform[0];
+              transform[1] = -transform[1];
+            }
+            textRuns.addGlyph(
+              loadedName,
+              transform,
+              rise,
+              unicode,
+              glyph.isUnicodeVisual,
+              extent,
+              charSpacingUnits,
+              spaceWidth,
+              vertical
             );
-          } else {
-            charSpacing += -scaledDim;
-            textState.translateTextMatrix(0, -charSpacing);
-          }
-          saveLastChar(" ");
-          continue;
-        }
-
-        if (!isZeroWidthDiacritic && !compareWithLastPosition(scaledDim)) {
-          // The glyph is not in page so just skip it but move the cursor.
-          if (!font.vertical) {
-            textState.translateTextMatrix(scaledDim * textState.textHScale, 0);
-          } else {
-            textState.translateTextMatrix(0, scaledDim);
-          }
-          continue;
-        }
-
-        // Must be called after compareWithLastPosition because
-        // the textContentItem could have been flushed.
-        const textChunk = ensureTextContentItem();
-        if (isZeroWidthDiacritic) {
-          scaledDim = 0;
-        }
-
-        const glyphUnicode = isInvisibleFormatMark ? "" : glyph.unicode;
-        if (!font.vertical) {
-          scaledDim *= textState.textHScale;
-          intersector?.addGlyph(
-            getCurrentTextTransform(),
-            scaledDim,
-            0,
-            glyphUnicode
-          );
-          textState.translateTextMatrix(scaledDim, 0);
-          textChunk.width += scaledDim;
-        } else {
-          intersector?.addGlyph(
-            getCurrentTextTransform(),
-            0,
-            scaledDim,
-            glyphUnicode
-          );
-          textState.translateTextMatrix(0, scaledDim);
-          scaledDim = Math.abs(scaledDim);
-          textChunk.height += scaledDim;
-        }
-
-        if (scaledDim) {
-          // Save the position after advancing by this glyph's width.
-          textChunk.prevTransform = getCurrentTextTransform();
-          textChunk.prevGlyphWidth = scaledDim;
-          textChunk.prevTextRise = textState.textRise;
-        }
-
-        if (!isInvisibleFormatMark) {
-          if (saveLastChar(glyphUnicode)) {
-            // Insert a standard space (U+0020) between non-whitespace glyphs
-            // when the preceding whitespace was skipped above.
-            textChunk.str.push(" ");
-            intersector?.addExtraChar(" ");
-          }
-
-          const unicode = disableNormalization
-            ? glyphUnicode
-            : glyph.normalizedUnicode;
-          if (!intersector) {
-            textChunk.str.push(unicode);
-          }
-          textLayerFonts?.addGlyph(
-            font,
-            unicode,
-            isZeroWidthDiacritic ? 0 : Math.abs(glyphWidth) * advanceScale
-          );
-        }
-
-        if (charSpacing) {
-          if (!font.vertical) {
-            textState.translateTextMatrix(
-              charSpacing * textState.textHScale,
-              0
-            );
-          } else {
-            textState.translateTextMatrix(0, -charSpacing);
+            textLayerFonts?.addGlyph(font, unicode, extent);
           }
         }
+        advanceTextMatrix((advance * fontSize) / 1000 + spacing, vertical);
       }
-    }
-
-    function appendEOL() {
-      intersector?.addExtraChar("\n");
-      resetLastChars();
-      if (textContentItem.initialized) {
-        textContentItem.hasEOL = true;
-        flushTextContentItem();
-      } else {
-        textContent.items.push({
-          str: "",
-          dir: "ltr",
-          width: 0,
-          height: 0,
-          transform: getCurrentTextTransform(),
-          fontName: textState.loadedName,
-          hasEOL: true,
-        });
-      }
-    }
-
-    function addFakeSpaces(width, transf, textOrientation) {
-      lastFakeSpaceExtraCharId = -1;
-      if (
-        textOrientation * textContentItem.spaceInFlowMin <= width &&
-        width <= textOrientation * textContentItem.spaceInFlowMax
-      ) {
-        if (textContentItem.initialized) {
-          resetLastChars();
-          textContentItem.str.push(" ");
-          lastFakeSpaceExtraCharId = intersector?.addExtraChar(" ") ?? -1;
-          if (textLayerFonts && !textContentItem.vertical) {
-            const [, , c, d] = textContentItem.transform;
-            textLayerFonts.addSpaceGap(
-              textContentItem.fontName,
-              (1000 * Math.abs(width) * textContentItem.textAdvanceScale) /
-                Math.hypot(c, d)
-            );
-          }
-        }
-        return false;
-      }
-
-      const fontName = textContentItem.fontName;
-
-      let height = 0;
-      if (textContentItem.vertical) {
-        height = width;
-        width = 0;
-      }
-
-      flushTextContentItem();
-      resetLastChars();
-      pushWhitespace({
-        width: Math.abs(width),
-        height: Math.abs(height),
-        transform: transf || getCurrentTextTransform(),
-        fontName,
-      });
-
-      return true;
-    }
-
-    function flushTextContentItem() {
-      if (!textContentItem.initialized || !textContentItem.str) {
-        return;
-      }
-
-      // Do final text scaling.
-      if (!textContentItem.vertical) {
-        textContentItem.totalWidth +=
-          textContentItem.width * textContentItem.textAdvanceScale;
-      } else {
-        textContentItem.totalHeight +=
-          textContentItem.height * textContentItem.textAdvanceScale;
-      }
-
-      textContent.items.push(runBidiTransform(textContentItem));
-      textContentItem.initialized = false;
-      resetAdaptiveSpacing();
-      textContentItem.str.length = 0;
     }
 
     function closePendingMarkedContentItems(level = 0) {
-      if (!includeMarkedContent || markedContentLevel <= level) {
+      if (!enableMarkedContent || markedContentLevel <= level) {
         return;
       }
-      flushTextContentItem();
+      textRuns.flush();
 
       for (; markedContentLevel > level; markedContentLevel--) {
         textContent.items.push({
@@ -3364,7 +2659,7 @@ class PartialEvaluator {
       if (batch && length < TEXT_CHUNK_BATCH_SIZE) {
         return;
       }
-      sink.enqueue(textContent, length);
+      textExtraction.enqueue(textContent, length);
       textContent.items = [];
       textContent.styles = Object.create(null);
     }
@@ -3374,7 +2669,7 @@ class PartialEvaluator {
     return new Promise(function promiseBody(resolve, reject) {
       const next = function (promise) {
         enqueueChunk(/* batch = */ true);
-        Promise.all([promise, sink.ready]).then(function () {
+        Promise.all([promise, textExtraction.ready]).then(function () {
           try {
             promiseBody(resolve, reject);
           } catch (ex) {
@@ -3404,7 +2699,6 @@ class PartialEvaluator {
         // operations, so we don't need to worry about them here.
 
         textState = stateManager.state;
-        currentTextState ||= textState.clone();
         const fn = operation.fn;
         args = operation.args;
 
@@ -3429,65 +2723,33 @@ class PartialEvaluator {
             textState.textRise = args[0];
             break;
           case OPS.setHScale:
-            if (textState.textHScale !== args[0] / 100) {
-              textState.textHScale = args[0] / 100;
-              resetAdaptiveSpacing();
-            }
+            textState.textHScale = args[0] / 100;
             break;
           case OPS.setLeading:
             textState.leading = args[0];
             break;
-          case OPS.moveText:
-            textState.translateTextLineMatrix(args[0], args[1]);
-            textState.textMatrix = textState.textLineMatrix.slice();
-            resetAdaptiveSpacing();
-            break;
           case OPS.setLeadingMoveText:
             textState.leading = -args[1];
-            textState.translateTextLineMatrix(args[0], args[1]);
-            textState.textMatrix = textState.textLineMatrix.slice();
-            resetAdaptiveSpacing();
+          /* falls through */
+          case OPS.moveText:
+            moveText(args[0], args[1]);
             break;
           case OPS.nextLine:
-            textState.carriageReturn();
-            resetAdaptiveSpacing();
+            moveText(0, -textState.leading);
             break;
           case OPS.setTextMatrix:
-            textState.setTextMatrix(
-              args[0],
-              args[1],
-              args[2],
-              args[3],
-              args[4],
-              args[5]
-            );
-            textState.setTextLineMatrix(
-              args[0],
-              args[1],
-              args[2],
-              args[3],
-              args[4],
-              args[5]
-            );
-            updateAdvanceScale();
-            resetAdaptiveSpacing();
+            textState.setTextLineMatrix(args);
+            resetTextMatrix();
             break;
           case OPS.setCharSpacing:
-            if (textState.charSpacing !== args[0]) {
-              textState.charSpacing = args[0];
-              resetAdaptiveSpacing();
-            }
+            textState.charSpacing = args[0];
             break;
           case OPS.setWordSpacing:
-            if (textState.wordSpacing !== args[0]) {
-              textState.wordSpacing = args[0];
-              resetAdaptiveSpacing();
-            }
+            textState.wordSpacing = args[0];
             break;
           case OPS.beginText:
-            textState.textMatrix = IDENTITY_MATRIX.slice();
-            textState.textLineMatrix = IDENTITY_MATRIX.slice();
-            resetAdaptiveSpacing();
+            textState.setTextLineMatrix(IDENTITY_MATRIX);
+            resetTextMatrix();
             textMarkedContentLevel = markedContentLevel;
             break;
           case OPS.endText:
@@ -3518,20 +2780,14 @@ class PartialEvaluator {
                 // the left or down by the given amount.
                 const str = showSpacedTextBuffer.join("");
                 showSpacedTextBuffer.length = 0;
-                buildTextContentItem({
-                  chars: str,
-                  extraSpacing: item * spaceFactor,
-                });
+                buildTextRun(str, item * spaceFactor);
               }
             }
 
             if (showSpacedTextBuffer.length > 0) {
               const str = showSpacedTextBuffer.join("");
               showSpacedTextBuffer.length = 0;
-              buildTextContentItem({
-                chars: str,
-                extraSpacing: 0,
-              });
+              buildTextRun(str, 0);
             }
             break;
           case OPS.showText:
@@ -3539,45 +2795,23 @@ class PartialEvaluator {
               self.ensureStateFont(stateManager.state);
               continue;
             }
-            buildTextContentItem({
-              chars: args[0],
-              extraSpacing: 0,
-            });
+            buildTextRun(args[0], 0);
             break;
           case OPS.nextLineShowText:
-            if (!stateManager.state.font) {
-              self.ensureStateFont(stateManager.state);
-              continue;
-            }
-            textState.carriageReturn();
-            resetAdaptiveSpacing();
-            buildTextContentItem({
-              chars: args[0],
-              extraSpacing: 0,
-            });
-            break;
           case OPS.nextLineSetSpacingShowText:
             if (!stateManager.state.font) {
               self.ensureStateFont(stateManager.state);
               continue;
             }
-            if (
-              textState.wordSpacing !== args[0] ||
-              textState.charSpacing !== args[1]
-            ) {
+            if (fn === OPS.nextLineSetSpacingShowText) {
               textState.wordSpacing = args[0];
               textState.charSpacing = args[1];
-              resetAdaptiveSpacing();
             }
-            textState.carriageReturn();
-            resetAdaptiveSpacing();
-            buildTextContentItem({
-              chars: args[2],
-              extraSpacing: 0,
-            });
+            moveText(0, -textState.leading);
+            buildTextRun(args.at(-1), 0);
             break;
           case OPS.paintXObject:
-            flushTextContentItem();
+            textRuns.flush();
             xobjs ??= resources.get("XObject") || Dict.empty;
 
             isValidName = args[0] instanceof Name;
@@ -3652,7 +2886,7 @@ class PartialEvaluator {
                 // Enqueue the `textContent` chunk before parsing the /Form
                 // XObject.
                 enqueueChunk();
-                const sinkWrapper = textSinkWrapper(sink);
+                const { chunkCount } = textExtraction;
 
                 self
                   .getTextContent({
@@ -3663,19 +2897,18 @@ class PartialEvaluator {
                         ? localResources
                         : resources,
                     stateManager: xObjStateManager,
-                    includeMarkedContent,
-                    sink: sinkWrapper,
+                    enableMarkedContent,
+                    sink: textExtraction,
                     seenStyles,
                     viewBox,
                     lang,
-                    disableNormalization,
-                    textLayerFonts,
+                    enableNormalization,
                     keepWhiteSpace,
                     prevRefs: seenRefs,
                     markedContentScope: xObjMarkedContentScope,
                   })
                   .then(function () {
-                    if (!sinkWrapper.enqueueInvoked) {
+                    if (textExtraction.chunkCount === chunkCount) {
                       emptyXObjectCache.set(name, dict.objId, true);
                     }
                     resolveXObject();
@@ -3728,7 +2961,7 @@ class PartialEvaluator {
                   resolveGState();
                   return;
                 }
-                flushTextContentItem();
+                textRuns.flush();
 
                 textState.fontName = null;
                 textState.fontSize = gStateFont[1];
@@ -3751,8 +2984,8 @@ class PartialEvaluator {
             );
             return;
           case OPS.beginMarkedContent:
-            flushTextContentItem();
-            if (includeMarkedContent) {
+            textRuns.flush();
+            if (enableMarkedContent) {
               markedContentLevel++;
 
               textContent.items.push({
@@ -3762,8 +2995,8 @@ class PartialEvaluator {
             }
             break;
           case OPS.beginMarkedContentProps:
-            flushTextContentItem();
-            if (includeMarkedContent) {
+            textRuns.flush();
+            if (enableMarkedContent) {
               markedContentLevel++;
 
               const mcid = args[1] instanceof Dict ? args[1].get("MCID") : null;
@@ -3777,8 +3010,8 @@ class PartialEvaluator {
             }
             break;
           case OPS.endMarkedContent:
-            flushTextContentItem();
-            if (includeMarkedContent) {
+            textRuns.flush();
+            if (enableMarkedContent) {
               if (markedContentLevel === 0) {
                 // Ignore unmatched EMC operators (issue 15629).
                 break;
@@ -3791,7 +3024,7 @@ class PartialEvaluator {
             }
             break;
         } // switch
-        if (textContent.items.length >= sink.desiredSize) {
+        if (textContent.items.length >= textExtraction.desiredSize) {
           // Wait for ready, if we reach highWaterMark.
           stop = true;
           break;
@@ -3801,7 +3034,7 @@ class PartialEvaluator {
         next(deferred);
         return;
       }
-      flushTextContentItem();
+      textRuns.flush();
       closePendingMarkedContentItems();
       enqueueChunk();
       resolve();
@@ -3816,7 +3049,7 @@ class PartialEvaluator {
             `task: "${reason}".`
         );
 
-        flushTextContentItem();
+        textRuns.flush();
         closePendingMarkedContentItems();
         enqueueChunk();
         return;
@@ -4146,11 +3379,19 @@ class PartialEvaluator {
 
     // Section 9.10.2 Mapping Character Codes to Unicode Values
     if (properties.hasIncludedToUnicodeMap) {
+      // The encoding, when known, gives the characters of the glyph shapes,
+      // used to detect the ToUnicode entries mapping to the mirrored ones.
+      if (
+        !properties.composite &&
+        (properties.hasEncoding || !properties.file)
+      ) {
+        properties.encodingToUnicode = this._simpleFontToUnicode(properties);
+      }
       // Some fonts contain incomplete ToUnicode data, causing issues with
       // text-extraction. For simple fonts, containing encoding information,
       // use a fallback ToUnicode map to improve this (fixes issue8229.pdf).
       if (!properties.composite && properties.hasEncoding) {
-        properties.fallbackToUnicode = this._simpleFontToUnicode(properties);
+        properties.fallbackToUnicode = properties.encodingToUnicode;
       }
       return properties.toUnicode;
     }
@@ -4764,9 +4005,7 @@ class PartialEvaluator {
             newProperties
           );
         }
-        const font = new Font(baseFontName, null, newProperties, this.options);
-        await Hellbox.generate(this, font);
-        return font;
+        return new Font(baseFontName, null, newProperties, this.options);
       }
     }
 
@@ -4997,7 +4236,6 @@ class PartialEvaluator {
         font.systemFontInfo = substitution;
       }
     }
-    await Hellbox.generate(this, font);
     return font;
   }
 
@@ -5043,11 +4281,17 @@ class PartialEvaluator {
 }
 
 class TranslatedFont {
-  #sent = false;
+  // The union of the d1 glyph bounds.
+  #glyphBBox = null;
+
+  #prepareSystemFont;
+
+  sent = null;
 
   #type3Loaded = null;
 
-  constructor({ loadedName, font, dict }) {
+  constructor({ loadedName, font, dict, prepareSystemFont }) {
+    this.#prepareSystemFont = prepareSystemFont;
     this.loadedName = loadedName;
     this.font = font;
     this.dict = dict;
@@ -5055,20 +4299,27 @@ class TranslatedFont {
   }
 
   send(handler) {
-    if (this.#sent) {
-      return;
+    return (this.sent ??= this.#send(handler));
+  }
+
+  async #send(handler) {
+    let fontData;
+    try {
+      if (this.#prepareSystemFont) {
+        // The renderer waits for the font dependency while parsing continues.
+        const prepare = this.#prepareSystemFont;
+        this.#prepareSystemFont = null;
+        await prepare();
+      }
+      fontData = this.font.exportData();
+    } catch (reason) {
+      fontData = new ErrorFont(reason.message).exportData();
     }
-    this.#sent = true;
-
-    const fontData = this.font.exportData(),
-      transfers = fontData.buffer ? [fontData.buffer] : null;
-
-    handler.send("commonobj", [this.loadedName, "Font", fontData], transfers);
-    // future path: switch to a SharedArrayBuffer
-    // const sab = new SharedArrayBuffer(data.byteLength);
-    // const view = new Uint8Array(sab);
-    // view.set(new Uint8Array(data));
-    // handler.send("commonobj", [this.loadedName, "Font", sab]);
+    handler.send(
+      "commonobj",
+      [this.loadedName, "Font", fontData],
+      fontData.buffer ? [fontData.buffer] : null
+    );
   }
 
   fallback(handler, evaluatorOptions) {
@@ -5166,6 +4417,7 @@ class TranslatedFont {
     }
 
     font.charProcOperatorList = charProcOperatorList;
+    font.glyphBBox = this.#glyphBBox;
     if (this._bbox) {
       font.isCharBBox = true;
       font.bbox = this._bbox;
@@ -5191,15 +4443,16 @@ class TranslatedFont {
       // Skip the d1 operator when its bounds are bogus (fixes issue14953.pdf).
       operatorList.fnArray.splice(0, 1);
       operatorList.argsArray.splice(0, 1);
-    } else if (
-      fontBBoxSize === 0 ||
-      Math.round(charBBoxSize / fontBBoxSize) >= 10
-    ) {
-      // Override the fontBBox when it's undefined/empty, or when it's at least
-      // (approximately) one order of magnitude smaller than the charBBox
-      // (fixes issue14999_reduced.pdf).
-      this._bbox ??= BBOX_INIT.slice();
-      Util.rectBoundingBox(...charBBox, this._bbox);
+    } else {
+      this.#glyphBBox ??= BBOX_INIT.slice();
+      Util.rectBoundingBox(...charBBox, this.#glyphBBox);
+      if (fontBBoxSize === 0 || Math.round(charBBoxSize / fontBBoxSize) >= 10) {
+        // Override the fontBBox when it's undefined/empty, or when it's at
+        // least (approximately) one order of magnitude smaller than the
+        // charBBox (fixes issue14999_reduced.pdf).
+        this._bbox ??= BBOX_INIT.slice();
+        Util.rectBoundingBox(...charBBox, this._bbox);
+      }
     }
 
     let i = 0,
@@ -5314,9 +4567,9 @@ class TextState {
 
   fontMatrix = FONT_IDENTITY_MATRIX;
 
-  textMatrix = IDENTITY_MATRIX.slice();
+  textMatrix = new Float32Array(IDENTITY_MATRIX);
 
-  textLineMatrix = IDENTITY_MATRIX.slice();
+  textLineMatrix = new Float32Array(IDENTITY_MATRIX);
 
   charSpacing = 0;
 
@@ -5328,24 +4581,12 @@ class TextState {
 
   textRise = 0;
 
-  setTextMatrix(a, b, c, d, e, f) {
-    const m = this.textMatrix;
-    m[0] = a;
-    m[1] = b;
-    m[2] = c;
-    m[3] = d;
-    m[4] = e;
-    m[5] = f;
+  setTextMatrix(matrix) {
+    this.textMatrix.set(matrix);
   }
 
-  setTextLineMatrix(a, b, c, d, e, f) {
-    const m = this.textLineMatrix;
-    m[0] = a;
-    m[1] = b;
-    m[2] = c;
-    m[3] = d;
-    m[4] = e;
-    m[5] = f;
+  setTextLineMatrix(matrix) {
+    this.textLineMatrix.set(matrix);
   }
 
   translateTextMatrix(x, y) {
@@ -5360,16 +4601,10 @@ class TextState {
     m[5] = m[1] * x + m[3] * y + m[5];
   }
 
-  carriageReturn() {
-    this.translateTextLineMatrix(0, -this.leading);
-    this.textMatrix = this.textLineMatrix.slice();
-  }
-
   clone() {
     const clone = Object.assign(Object.create(this), this);
     clone.textMatrix = this.textMatrix.slice();
     clone.textLineMatrix = this.textLineMatrix.slice();
-    clone.fontMatrix = this.fontMatrix.slice();
     return clone;
   }
 }

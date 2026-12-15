@@ -378,7 +378,7 @@ appConfig: null,
     if (!hash) {
       return;
     }
-    const { mainContainer, viewerContainer } = this.appConfig,
+    const { mainContainer } = this.appConfig,
       params = parseQueryString(hash);
 
     const loadPDFBug = async () => {
@@ -414,15 +414,8 @@ appConfig: null,
           AppOptions.set("textLayerMode", TextLayerMode.DISABLE);
           break;
         case "visible":
-        case "shadow":
-        case "hover":
-          viewerContainer.classList.add(`textLayer-${params.get("textlayer")}`);
-          try {
-            await loadPDFBug();
-            this._PDFBug.loadCSS();
-          } catch (ex) {
-            NgxConsole.error("_parseHashParams:", ex);
-          }
+          // Draw the glyph boxes of the text layer fonts.
+          AppOptions.set("debugTextLayerFonts", true);
           break;
       }
     }
@@ -456,7 +449,6 @@ appConfig: null,
       disableHistory: x => x === "true",
       disableRange: x => x === "true",
       disableStream: x => x === "true",
-      newTextLayerMode: x => x | 0,
       verbosity: x => x | 0,
     };
 
@@ -832,7 +824,6 @@ appConfig: null,
         AppOptions.get("enableScripting") && pdfScriptingManager,
       l10n,
       textLayerMode: AppOptions.get("textLayerMode"),
-      newTextLayerMode: AppOptions.get("newTextLayerMode"),
       annotationMode: AppOptions.get("annotationMode"),
       annotationEditorMode,
       annotationEditorHighlightColors: AppOptions.get("highlightEditorColors"),
@@ -2338,6 +2329,9 @@ appConfig: null,
           this.setInitialView(hash);
         })
         .catch(() => {
+          if (pdfDocument !== this.pdfDocument) {
+            return; // The document was closed while initializing.
+          }
           // Ensure that the document is always completely initialized,
           // even if there are any errors thrown above.
           this.setInitialView();
@@ -2358,6 +2352,9 @@ appConfig: null,
         this._initializeAutoPrint(pdfDocument, openActionPromise);
       },
       reason => {
+        if (pdfDocument !== this.pdfDocument) {
+          return; // The document was closed while the pages loaded.
+        }
         // #1401 modified by ngx-extended-pdf-viewer
         if (PDFViewerApplication.onError) {
           PDFViewerApplication.onError(reason);

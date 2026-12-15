@@ -54,6 +54,9 @@ import { setLayerDimensions } from "./dom_utils.js";
 const MAX_TEXT_DIVS_TO_RENDER = 100000;
 const DEFAULT_FONT_SIZE = 30;
 
+// Used in the `#appendText` method.
+const TX = new Float32Array(6);
+
 class TextLayer {
   #capability = createPromiseCapability();
 
@@ -70,6 +73,8 @@ class TextLayer {
   #lang = null;
 
   #layoutTextParams = null;
+
+  #hasTextLayerFonts = false;
 
   #ownerDocument;
 
@@ -146,7 +151,14 @@ class TextLayer {
       ctx: null,
     };
     const { pageWidth, pageHeight, pageX, pageY } = viewport.rawDims;
-    this.#transform = [1, 0, 0, -1, -pageX, pageY + pageHeight];
+    this.#transform = new Float32Array([
+      1,
+      0,
+      0,
+      -1,
+      -pageX,
+      pageY + pageHeight,
+    ]);
     this.#pageWidth = pageWidth;
     this.#pageHeight = pageHeight;
 
@@ -228,6 +240,15 @@ class TextLayer {
           if (!this.#reader) {
             break;
           }
+          if (
+            !this.#hasTextLayerFonts &&
+            this.#fonts
+              .values()
+              .some(({ fontFace }) => fontFace.status === "loaded")
+          ) {
+            this.#hasTextLayerFonts = true;
+            this.#rootContainer.classList.add("textLayerFonts");
+          }
         }
         this.#processItems(value.items);
       }
@@ -280,6 +301,7 @@ class TextLayer {
       }
     }
     this.#fonts.clear();
+    this.#rootContainer.classList.remove("textLayerFonts");
   }
 
   /**
@@ -388,39 +410,46 @@ class TextLayer {
   #appendText(geom) {
     // Initialize all used properties to keep the caches monomorphic.
     const textDiv = this.#ownerDocument.createElement("span");
+    const isSpace = geom.str === " ";
     const textDivProperties = {
       angle: 0,
       canvasWidth: 0,
       hasText: geom.str !== "",
       hasEOL: geom.hasEOL,
       fontSize: 0,
+      fontAdvance: 0,
+      scaleX: 1,
     };
     this.#textDivs.push(textDiv);
 
-    const tx = Util.transform(this.#transform, geom.transform);
-    let angle = Math.atan2(tx[1], tx[0]);
+    Util.transform(this.#transform, geom.transform, TX);
+    let angle = Math.atan2(TX[1], TX[0]);
     const style = this.#styleCache[geom.fontName];
     if (style.vertical) {
       angle += Math.PI / 2;
     }
 
-    let fontFamily =
-      (this.#fontInspectorEnabled && style.fontSubstitution) ||
-      style.fontFamily;
-
-    // Workaround for bug 1922063.
-    fontFamily = TextLayer.fontFamilyMap.get(fontFamily) || fontFamily;
-    let ascent;
     const { textLayerFont } = style;
-    if (
+    let fontFamily,
+      ascent,
+      advanceScale = 1;
+    const hasTextLayerFont =
       textLayerFont &&
-      this.#fonts.get(textLayerFont.name)?.fontFace.status === "loaded"
-    ) {
-      // The other fonts are only used for the characters missing in it.
-      fontFamily = `"${textLayerFont.name}", ${fontFamily}`;
+      this.#fonts.get(textLayerFont.name)?.fontFace.status === "loaded";
+    if (hasTextLayerFont) {
+      fontFamily = textLayerFont.name;
       ascent = textLayerFont.ascent;
+      advanceScale = textLayerFont.advanceScale;
+      textDivProperties.fontAdvance =
+        (geom.textLayerAdvance ?? 0) / advanceScale;
+    } else {
+      fontFamily =
+        (this.#fontInspectorEnabled && style.fontSubstitution) ||
+        style.fontFamily;
+      // Workaround for bug 1922063.
+      fontFamily = TextLayer.fontFamilyMap.get(fontFamily) || fontFamily;
     }
-    const fontHeight = Math.hypot(tx[2], tx[3]);
+    const fontHeight = Math.hypot(TX[2], TX[3]);
     const fontAscent =
       fontHeight *
       (ascent ??
@@ -428,11 +457,11 @@ class TextLayer {
 
     let left, top;
     if (angle === 0) {
-      left = tx[4];
-      top = tx[5] - fontAscent;
+      left = TX[4];
+      top = TX[5] - fontAscent;
     } else {
-      left = tx[4] + fontAscent * Math.sin(angle);
-      top = tx[5] - fontAscent * Math.cos(angle);
+      left = TX[4] + fontAscent * Math.sin(angle);
+      top = TX[5] - fontAscent * Math.cos(angle);
     }
 
     const divStyle = textDiv.style;
@@ -464,26 +493,26 @@ class TextLayer {
     if (angle !== 0) {
       textDivProperties.angle = angle * (180 / Math.PI);
     }
-    // We don't bother scaling single-char text divs, because it has very
-    // little effect on text highlighting. This makes scrolling on docs with
-    // lots of such divs a lot faster.
-    let shouldScaleText = false;
-    if (geom.str.length > 1) {
-      shouldScaleText = true;
-    } else if (geom.str !== " " && geom.transform[0] !== geom.transform[3]) {
-      const absScaleX = Math.abs(geom.transform[0]),
-        absScaleY = Math.abs(geom.transform[3]);
+    // Different PDF glyphs can map to the same character. The generated font
+    // has one advance for it, so even an isolated glyph may need width fitting.
+    let shouldScaleText =
+      geom.str.length > 1 ||
+      (hasTextLayerFont && (!isSpace || advanceScale !== 1));
+    const scaleX = geom.transform[0],
+      scaleY = geom.transform[3];
+    if (!shouldScaleText && !isSpace && scaleX !== scaleY) {
       // When the horizontal/vertical scaling differs significantly, also scale
       // even single-char text to improve highlighting (fixes issue11713.pdf).
-      if (
-        absScaleX !== absScaleY &&
-        Math.max(absScaleX, absScaleY) / Math.min(absScaleX, absScaleY) > 1.5
-      ) {
-        shouldScaleText = true;
-      }
+      const absScaleX = Math.abs(scaleX),
+        absScaleY = Math.abs(scaleY);
+      shouldScaleText =
+        Math.max(absScaleX, absScaleY) > 1.5 * Math.min(absScaleX, absScaleY);
     }
     if (shouldScaleText) {
       textDivProperties.canvasWidth = style.vertical ? geom.height : geom.width;
+      if (!textDivProperties.canvasWidth && textDivProperties.fontAdvance > 0) {
+        textDivProperties.scaleX = 0;
+      }
     }
 
     // Finally, layout and append the text to the DOM.
@@ -504,35 +533,37 @@ class TextLayer {
   #layout(params) {
     const { div, properties, ctx } = params;
     const { style } = div;
-    const { canvasWidth, fontSize } = properties;
+    const { canvasWidth, fontSize, fontAdvance } = properties;
+    let { scaleX } = properties;
 
     if (canvasWidth !== 0 && fontSize !== 0 && properties.hasText) {
-      const { fontFamily } = style;
-      // Firefox quantizes canvas font sizes after dividing by the device-pixel
-      // ratio. Measure at a quantized size, then rescale the width.
-      const pixelRatio = this.#pixelRatio;
-      const measuredSize =
-        TextLayer.#quantizeFontSize((fontSize * this.#scale) / pixelRatio) *
-        pixelRatio;
+      let width = fontAdvance * fontSize;
+      if (!width) {
+        // Firefox quantizes canvas font sizes after dividing by the
+        // device-pixel ratio. Measure at a quantized size, then rescale the
+        // width.
+        const pixelRatio = this.#pixelRatio;
+        const measuredSize =
+          TextLayer.#quantizeFontSize((fontSize * this.#scale) / pixelRatio) *
+          pixelRatio;
 
-      TextLayer.#ensureCtxFont(ctx, measuredSize, fontFamily);
-      // Only measure the width for multi-char text divs, see `appendText`.
-      try { // #707 modified by ngx-extended-pdf-viewer
-        const { width } = ctx.measureText(div.textContent);
-
-        if (width > 0) {
-          transform = `scaleX(${(canvasWidth * this.#scale) / width}) ${transform}`;
+        TextLayer.#ensureCtxFont(ctx, measuredSize, style.fontFamily);
+        // #707 modified by ngx-extended-pdf-viewer
+        try {
+          width =
+            (ctx.measureText(div.textContent).width * fontSize) / measuredSize;
+        } catch {
+          // measureText() throws when a privacy add-on blocks canvas access
         }
-      } catch (fingerprintIsBlockedException) {} // #707 modified by ngx-extended-pdf-viewer
-
-      const { width } = ctx.measureText(div.textContent);
+        // #707 end of modification by ngx-extended-pdf-viewer
+      }
 
       if (width > 0) {
-        style.setProperty(
-          "--scale-x",
-          (canvasWidth * measuredSize) / (width * fontSize)
-        );
+        scaleX = canvasWidth / width;
       }
+    }
+    if (scaleX !== 1) {
+      style.setProperty("--scale-x", scaleX);
     }
     if (properties.angle !== 0) {
       style.setProperty("--rotate", `${properties.angle}deg`);

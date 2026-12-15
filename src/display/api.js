@@ -31,6 +31,7 @@ import {
   RenderingIntentFlag,
   setVerbosityLevel,
   shadow,
+  TEXT_CONTENT_CHUNK_SIZE,
   unreachable,
   warn,
 } from "../shared/util.js";
@@ -148,9 +149,12 @@ const RENDERING_CANCELLED_TIMEOUT = 100; // ms
  * @property {string} [wasmUrl] - The URL where the wasm files are located.
  *   Include the trailing slash.
  * @property {boolean} [useWorkerFetch] - Enable using the Fetch API in the
- *   worker-thread when reading built-in CMap files, standard font files,
- *   and wasm files. If `true`, the `BinaryDataFactory` option is ignored.
- *   The default value is `true` in web environments and `false` in Node.js.
+ *   worker-thread when reading built-in CMap files, ICC profiles, standard
+ *   font files, and wasm files. If `true`, the `BinaryDataFactory` option is
+ *   ignored.
+ *   In web environments, this defaults to `true` when using the default
+ *   `BinaryDataFactory`, packed CMaps, and valid fetch URLs for all four
+ *   resources. It defaults to `false` in Node.js.
  * @property {boolean} [useWasm] - Attempt to use WebAssembly in order to
  *    improve e.g. image decoding performance.
  *    The default value is `true`.
@@ -179,6 +183,9 @@ const RENDERING_CANCELLED_TIMEOUT = 100; // ms
  *   parsed font data from the worker-thread. This may be useful for debugging
  *   purposes (and backwards compatibility), but note that it will lead to
  *   increased memory usage. The default value is `false`.
+ * @property {boolean} [debugTextLayerFonts] - When true, the glyphs of the
+ *   text layer fonts are the outlines of their boxes. This may be useful for
+ *   debugging purposes. The default value is `false`.
  * @property {boolean} [enableXfa] - Render Xfa forms if any.
  *   The default value is `false`.
  * @property {HTMLDocument} [ownerDocument] - Specify an explicit document
@@ -206,8 +213,8 @@ const RENDERING_CANCELLED_TIMEOUT = 100; // ms
  *    create SVG filters when rendering some images on the main canvas.
  *    The default value is {DOMFilterFactory}.
  * @property {object} [BinaryDataFactory] - The factory that will be used when
- *   falling back to reading built-in CMap files, standard font files,
- *   and wasm files in the main-thread.
+ *   falling back to reading built-in CMap files, ICC profiles, standard font
+ *   files, and wasm files in the main-thread.
  *   The default value is {DOMBinaryDataFactory}.
  * @property {boolean} [enableHWA] - Enables hardware acceleration for
  *   rendering. The default value is `true`.
@@ -291,6 +298,7 @@ function getDocument(src = {}) {
   const disableFontFace =
     typeof src.disableFontFace === "boolean" ? src.disableFontFace : isNodeJS;
   const fontExtraProperties = src.fontExtraProperties === true;
+  const debugTextLayerFonts = src.debugTextLayerFonts === true;
   const enableXfa = src.enableXfa === true;
   const ownerDocument = src.ownerDocument || globalThis.document;
   const disableRange = src.disableRange === true;
@@ -339,9 +347,11 @@ function getDocument(src = {}) {
           BinaryDataFactory === DOMBinaryDataFactory &&
           cMapUrl &&
           cMapPacked &&
+          iccUrl &&
           standardFontDataUrl &&
           wasmUrl &&
           isValidFetchUrl(cMapUrl, document.baseURI) &&
+          isValidFetchUrl(iccUrl, document.baseURI) &&
           isValidFetchUrl(standardFontDataUrl, document.baseURI) &&
           isValidFetchUrl(wasmUrl, document.baseURI)
         ));
@@ -364,7 +374,12 @@ function getDocument(src = {}) {
       (typeof PDFJSDev !== "undefined" && PDFJSDev.test("MOZCENTRAL")) ||
       useWorkerFetch
         ? null
-        : new BinaryDataFactory({ cMapUrl, standardFontDataUrl, wasmUrl }),
+        : new BinaryDataFactory({
+            cMapUrl,
+            iccUrl,
+            standardFontDataUrl,
+            wasmUrl,
+          }),
   };
 
   if (!worker) {
@@ -419,6 +434,7 @@ function getDocument(src = {}) {
       isImageDecoderSupported,
       canvasMaxAreaInBytes,
       fontExtraProperties,
+      debugTextLayerFonts,
       useSystemFonts,
       useWasm,
       useWorkerFetch,
@@ -436,6 +452,7 @@ function getDocument(src = {}) {
     rendererWorker: task._rendererWorker,
     enableWebGPU,
     loadingParams: {
+      debugTextLayerFonts,
       disableAutoFetch,
       enableXfa,
     },
@@ -1217,15 +1234,10 @@ class PDFDocumentProxy {
 /**
  * Page getTextContent parameters.
  * @typedef {object} getTextContentParameters
- * @property {boolean} [includeMarkedContent] - When true include marked
- *   content items in the items array of TextContent. The default is `false`.
- * @property {boolean} [disableNormalization] - When true the text is *not*
- *   normalized in the worker-thread. The default is `false`.
- * @property {boolean} [includeTextLayerFonts] - When true include, in the
- *   styles, the fonts to use in the text layer, see {@link TextLayerFont}.
- *   The default is `false`.
- * @property {boolean} [debugTextLayerFonts] - When true, the glyphs of the
- *   text layer fonts are the outlines of their boxes. The default is `false`.
+ * @property {boolean} [enableMarkedContent] - When true include marked
+ *   content items in the items array of TextContent. The default is `true`.
+ * @property {boolean} [enableNormalization] - When true the text is
+ *   normalized in the worker-thread. The default is `true`.
  */
 
 /**
@@ -1233,7 +1245,7 @@ class PDFDocumentProxy {
  * @typedef {object} TextContent
  * @property {Array<TextItem | TextMarkedContent>} items - Array of
  *   {@link TextItem} and {@link TextMarkedContent} objects. TextMarkedContent
- *   items are included when includeMarkedContent is true.
+ *   items are included when enableMarkedContent is true.
  * @property {Record<string, TextStyle>} styles - {@link TextStyle} objects,
  *   indexed by font name.
  * @property {string | null} lang - The document /Lang attribute.
@@ -1244,12 +1256,14 @@ class PDFDocumentProxy {
  * @typedef {object} TextItem
  * @property {string} str - Text content.
  * @property {string} dir - Text direction: 'ttb', 'ltr' or 'rtl'.
- * @property {Array<any>} transform - Transformation matrix.
+ * @property {Float32Array} transform - Six-element transformation matrix.
  * @property {number} width - Width in device space.
  * @property {number} height - Height in device space.
  * @property {string} fontName - Font name used by PDF.js for converted font.
  * @property {boolean} hasEOL - Indicating if the text content is followed by a
  *   line-break.
+ * @property {number} [textLayerAdvance] - Advance of the text in the generated
+ *   font, in em.
  */
 
 /**
@@ -1268,7 +1282,8 @@ class PDFDocumentProxy {
  * @property {number} descent - Font descent.
  * @property {boolean} vertical - Whether or not the text is in vertical mode.
  * @property {string} fontFamily - The possible font family.
- * @property {TextLayerFont} [textLayerFont] - See `includeTextLayerFonts`.
+ * @property {TextLayerFont} [textLayerFont] - The generated font for the text
+ *   layer, when available.
  */
 
 /**
@@ -1278,6 +1293,7 @@ class PDFDocumentProxy {
  * @property {string} name - Font family name.
  * @property {Uint8Array} data - TrueType font.
  * @property {number} ascent - Fraction of the em above the baseline.
+ * @property {number} advanceScale - Multiplier from encoded to PDF advances.
  */
 
 /**
@@ -1549,6 +1565,14 @@ class PDFPageProxy {
   }
 
   /**
+   * @type {DocumentInitParameters} A subset of the current
+   *   {DocumentInitParameters}, which are needed in the viewer.
+   */
+  get loadingParams() {
+    return this._transport.loadingParams;
+  }
+
+  /**
    * @type {boolean} True if only XFA form.
    */
   get isPureXfa() {
@@ -1812,23 +1836,14 @@ class PDFPageProxy {
    * @param {getTextContentParameters} params - getTextContent parameters.
    * @returns {ReadableStream} Stream for reading text content chunks.
    */
-  streamTextContent({
-    includeMarkedContent,
-    disableNormalization,
-    includeTextLayerFonts,
-    debugTextLayerFonts,
-  } = {}) {
-    const TEXT_CONTENT_CHUNK_SIZE = 100;
-
+  streamTextContent({ enableMarkedContent, enableNormalization } = {}) {
     return this._transport.messageHandler.sendWithStream(
       "GetTextContent",
       {
         pageId: this.#pagesMapper.getPageId(this._pageIndex + 1) - 1,
         pageIndex: this._pageIndex,
-        includeMarkedContent: includeMarkedContent === true,
-        disableNormalization: disableNormalization === true,
-        includeTextLayerFonts: includeTextLayerFonts === true,
-        debugTextLayerFonts: debugTextLayerFonts === true,
+        enableMarkedContent: enableMarkedContent !== false,
+        enableNormalization: enableNormalization !== false,
       },
       {
         highWaterMark: TEXT_CONTENT_CHUNK_SIZE,
@@ -2836,6 +2851,11 @@ class WorkerTransport {
       const page = this.#pageCache.get(data.pageProxyId);
       page._startRenderPage(data.transparency, data.cacheKey);
     });
+
+    messageHandler.on(
+      "LoadSystemFont",
+      data => !this.destroyed && this.fontLoader.hasSystemFontGlyphs(data)
+    );
 
     const objectHandler = new ObjectHandler({
       messageHandler,
