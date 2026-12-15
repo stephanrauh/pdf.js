@@ -19,8 +19,17 @@ import { warn } from "../shared/util.js";
 
 // Attempt native decoding first, and fallback to the JS decoder.
 async function decodeBrotli(data) {
-  const stream = new BrotliStream(new Stream(data), data.length);
-  return (await stream.asyncGetBytes()) ?? stream.getBytes();
+  // modified by ngx-extended-pdf-viewer - servers that send `.br` files with
+  // `Content-Encoding: br` make the browser decompress them before we see
+  // them. Decoding those bytes again fails, so use them as they are.
+  try {
+    const stream = new BrotliStream(new Stream(data), data.length);
+    return (await stream.asyncGetBytes()) ?? stream.getBytes();
+  } catch (ex) {
+    warn(`decodeBrotli - "${ex}", using the data as is (was it already decompressed by the browser?).`);
+    return data;
+  }
+  // end of modification by ngx-extended-pdf-viewer
 }
 
 class WasmLoader {
