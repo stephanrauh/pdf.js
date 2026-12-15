@@ -71,6 +71,13 @@ class PDFOutlineViewer extends BaseTreeViewer {
       internalOpt
     );
     eventBus.on(
+      "pagesedited",
+      evt => {
+        this._pageNumberToDestHashCapability = null;
+      },
+      internalOpt
+    );
+    eventBus.on(
       "pagesloaded",
       evt => {
         this._isPagesLoaded = !!evt.pagesCount;
@@ -298,7 +305,7 @@ class PDFOutlineViewer extends BaseTreeViewer {
       return;
     }
 
-    const pageNumberToDestHash = await this._getPageNumberToDestHash(
+    const pageNumberToDestHash = await this.#getPageNumberToDestHash(
       this._pdfDocument
     );
     if (!pageNumberToDestHash) {
@@ -330,13 +337,13 @@ class PDFOutlineViewer extends BaseTreeViewer {
    * consider *one* destination per page when finding/highlighting the current
    * outline item (similar to e.g. Adobe Reader); more specifically, we choose
    * the *first* outline item at the *lowest* level of the outline tree.
-   * @private
    */
-  async _getPageNumberToDestHash(pdfDocument) {
+  async #getPageNumberToDestHash(pdfDocument) {
     if (this._pageNumberToDestHashCapability) {
       return this._pageNumberToDestHashCapability.promise;
     }
-    this._pageNumberToDestHashCapability = createPromiseCapability();
+    const capability = (this._pageNumberToDestHashCapability =
+      createPromiseCapability());
 
     const pageNumberToDestHash = new Map(),
       pageNumberNesting = new Map();
@@ -349,8 +356,14 @@ class PDFOutlineViewer extends BaseTreeViewer {
         if (typeof dest === "string") {
           explicitDest = await pdfDocument.getDestination(dest);
 
-          if (pdfDocument !== this._pdfDocument) {
-            return null; // The document was closed while the data resolved.
+          if (
+            capability !== this._pageNumberToDestHashCapability ||
+            pdfDocument !== this._pdfDocument
+          ) {
+            // The pages were edited, or the document was closed while
+            // the destination resolved.
+            capability.resolve(null);
+            return capability.promise;
           }
         } else {
           explicitDest = dest;
@@ -359,9 +372,25 @@ class PDFOutlineViewer extends BaseTreeViewer {
           const [destRef] = explicitDest;
 
           if (destRef && typeof destRef === "object") {
-            // The page reference must be available, since the current method
-            // won't be invoked until all pages have been loaded.
             pageNumber = pdfDocument.cachedPageNumber(destRef);
+
+            if (!pageNumber) {
+              // Fetch the page reference if it's not yet available.
+              // This could occur e.g. if pages are initialized lazily.
+              try {
+                pageNumber = (await pdfDocument.getPageIndex(destRef)) + 1;
+              } catch {}
+
+              if (
+                capability !== this._pageNumberToDestHashCapability ||
+                pdfDocument !== this._pdfDocument
+              ) {
+                // The pages were edited, or the document was closed while
+                // the pageIndex resolved.
+                capability.resolve(null);
+                return capability.promise;
+              }
+            }
           } else if (Number.isInteger(destRef)) {
             pageNumber = destRef + 1;
           }
@@ -383,10 +412,10 @@ class PDFOutlineViewer extends BaseTreeViewer {
       }
     }
 
-    this._pageNumberToDestHashCapability.resolve(
+    capability.resolve(
       pageNumberToDestHash.size > 0 ? pageNumberToDestHash : null
     );
-    return this._pageNumberToDestHashCapability.promise;
+    return capability.promise;
   }
 }
 

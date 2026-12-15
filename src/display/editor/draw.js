@@ -278,6 +278,11 @@ class DrawingEditor extends AnnotationEditor {
     return this.rotation;
   }
 
+  /** @inheritdoc */
+  get _positionRotation() {
+    return this._drawRotation;
+  }
+
   get _opacityName() {
     return this.constructor.typesMap.get(this.opacityType);
   }
@@ -434,7 +439,7 @@ class DrawingEditor extends AnnotationEditor {
   }
 
   /** @inheritdoc */
-  _onTranslating(_x, _y) {
+  _onTranslating() {
     this.parent?.drawLayer.updateProperties(this._drawId, {
       bbox: this.#rotateBox(),
     });
@@ -442,18 +447,14 @@ class DrawingEditor extends AnnotationEditor {
 
   /** @inheritdoc */
   _onTranslated() {
-    this.parent?.drawLayer.updateProperties(
-      this._drawId,
-      DrawingEditor._mergeSVGProperties(
-        this._drawOutlines.getPathTranslatedSVGProperties(
-          this.#convertToDrawSpace(),
-          this.parentDimensions
-        ),
-        {
-          bbox: this.#rotateBox(),
-        }
-      )
+    const properties = this._drawOutlines.getPathTranslatedSVGProperties(
+      this.#convertToDrawSpace(),
+      this.parentDimensions
     );
+    this.parent?.drawLayer.updateProperties(this._drawId, {
+      ...properties,
+      bbox: this.#rotateBox(),
+    });
   }
 
   _onStartDragging() {
@@ -560,11 +561,7 @@ class DrawingEditor extends AnnotationEditor {
     }
 
     // Detached drawings don't receive zoom or rotation updates.
-    const bbox = this._drawOutlines.updateParentDimensions(
-      this.parentDimensions,
-      this.parent.scale
-    );
-    this.#updateBbox(bbox ?? this._drawOutlines.box, /* fixPosition = */ false);
+    this.#updateScale(/* forceUpdate = */ true);
     this.rotate();
   }
 
@@ -781,6 +778,16 @@ class DrawingEditor extends AnnotationEditor {
     }
   }
 
+  /** @inheritdoc */
+  _setRotation(rotation) {
+    super._setRotation(rotation);
+    const properties = this._drawOutlines.setRotation(rotation);
+    if (this._drawId === null) {
+      return;
+    }
+    this.parent.drawLayer.updateProperties(this._drawId, properties);
+  }
+
   /**
    * @inheritdoc
    * @param {number} [parentRotation] - The parent rotation to apply.
@@ -832,17 +839,53 @@ class DrawingEditor extends AnnotationEditor {
     }
   }
 
+  /** @inheritdoc */
+  get dragState() {
+    return {
+      ...super.dragState,
+      innerMargin: this._drawOutlines.innerMargin,
+    };
+  }
+
+  /** @inheritdoc */
+  _setParentAndPosition(parent, state, fixPosition) {
+    if (!this.parent) {
+      // Catch up on zoom changes missed while detached.
+      this.#updateScale();
+    }
+    // Adjust for padding changes to restore the path's PDF position.
+    const marginDelta = state.innerMargin - this._drawOutlines.innerMargin;
+    const [dx, dy] = DrawingEditor._rotatePoint(
+      marginDelta,
+      marginDelta,
+      this._positionRotationOnPage(state.pageRotation)
+    );
+    const [width, height] = state.pageDimensions;
+    super._setParentAndPosition(
+      parent,
+      { ...state, x: state.x + dx / width, y: state.y + dy / height },
+      fixPosition
+    );
+  }
+
   onScaleChanging() {
     if (!this.parent) {
       return;
     }
+    this.#updateScale();
+  }
+
+  #updateScale(forceUpdate = false) {
     const bbox = this._drawOutlines.updateParentDimensions(
       this.parentDimensions,
-      this.parent.scale
+      this.parentScale
     );
-    if (bbox) {
+    if (bbox || forceUpdate) {
       // Only the editor padding changes with zoom. The stroke stays put.
-      this.#updateBbox(bbox, /* fixPosition = */ false);
+      this.#updateBbox(
+        bbox ?? this._drawOutlines.box,
+        /* fixPosition = */ false
+      );
     }
   }
 
@@ -907,6 +950,15 @@ class DrawingEditor extends AnnotationEditor {
    */
   static _getDrawingTarget(_parent, { target }) {
     return target;
+  }
+
+  /**
+   * @param {AnnotationEditorLayer} _parent
+   * @param {HTMLElement} target
+   * @returns {DOMRect} Drawing bounds in viewport coordinates.
+   */
+  static _getDrawingBox(_parent, target) {
+    return target.getBoundingClientRect();
   }
 
   /**
@@ -976,7 +1028,7 @@ class DrawingEditor extends AnnotationEditor {
       y: boxY,
       width: parentWidth,
       height: parentHeight,
-    } = target.getBoundingClientRect();
+    } = this._getDrawingBox(parent, target);
 
     // #3260 modified by ngx-extended-pdf-viewer
     // A stroke that never reached `pointerup` still has its window listeners

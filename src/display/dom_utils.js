@@ -339,6 +339,8 @@ function isCSSRoundSupported() {
 // #3273 end of modification by ngx-extended-pdf-viewer
 
 /**
+ * Set layer dimensions using CSS scale variables. Set `--layer-zoom` to `1`
+ * for unzoomed layers.
  * @param {HTMLDivElement} div
  * @param {PageViewport} viewport
  * @param {boolean} mustFlip
@@ -354,14 +356,15 @@ function setLayerDimensions(
     const { pageWidth, pageHeight } = viewport.rawDims;
     const { style } = div;
 
+    // Round before dividing by the layer zoom to match the displayed canvas.
     // #3273 modified by ngx-extended-pdf-viewer
-    const widthStr = isCSSRoundSupported()
-        ? `round(down, var(--total-scale-factor) * ${pageWidth}px, var(--scale-round-x))`
-        : `calc(var(--total-scale-factor) * ${pageWidth}px)`,
-      heightStr = isCSSRoundSupported()
-        ? `round(down, var(--total-scale-factor) * ${pageHeight}px, var(--scale-round-y))`
-        : `calc(var(--total-scale-factor) * ${pageHeight}px)`;
+    const dimension = (size, axis) =>
+      isCSSRoundSupported()
+        ? `calc(round(down, var(--total-scale-factor) * ${size}px, var(--scale-round-${axis})) / var(--layer-zoom))`
+        : `calc(var(--total-scale-factor) * ${size}px / var(--layer-zoom))`;
     // #3273 end of modification by ngx-extended-pdf-viewer
+    const widthStr = dimension(pageWidth, "x");
+    const heightStr = dimension(pageHeight, "y");
 
     if (!mustFlip || viewport.rotation % 180 === 0) {
       style.width = widthStr;

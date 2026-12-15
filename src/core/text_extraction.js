@@ -15,8 +15,11 @@
 
 import { AbortException, TEXT_CONTENT_CHUNK_SIZE } from "../shared/util.js";
 import {
+  getKerningKey,
   getTextAdvance,
   isZeroWidth,
+  reserveFixedSpace,
+  roundTextGap,
   TextLayerFonts,
 } from "./text_layer_font.js";
 import { bidi } from "./bidi.js";
@@ -28,8 +31,9 @@ const SIMPLE_TEXT =
   /^[ 0-9\u30fc\uff10-\uff19\uff70\p{sc=Latin}\p{sc=Greek}\p{sc=Cyrillic}\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\p{sc=Lao}\p{Mn}\p{P}\p{Sc}\p{Sm}\p{Sk}]+$/u;
 const SIMPLE_RTL_TEXT =
   /^[ \ufb50-\ufdff\ufe70-\ufefc\p{sc=Hebr}\p{Mn}\p{P}]+$/u;
-const GAP_STEP = 5; // thousandths of an em
 const MIN_SPACE_GAP = 30;
+// Firefox rounds spacing below this size to zero at 100% zoom.
+const MIN_CSS_SPACING = 1 / 160;
 const MAX_GLYPH_OVERLAP = 200;
 const MAX_INLINE_SPACE = 600; // thousandths of an em
 // In page units, how far the cursor can move back before the previous glyph's
@@ -41,6 +45,8 @@ const MIN_SPACE_THRESHOLD = 102; // thousandths of an em
 const MAX_SPACE_WIDTH = 333; // thousandths of an em
 // For Type 3 fonts, a fraction of the narrower adjacent glyph.
 const TYPE3_SPACE_FACTOR = 0.25;
+// In page units, for the edges of adjacent items.
+const EDGE_TOLERANCE = 1e-3;
 
 // Offsets and advances along the baseline are in thousandths of an em.
 function transformAt(transform, offset, vertical) {
@@ -99,22 +105,22 @@ function hasSameAxes(left, right) {
   );
 }
 
-// For a reflected transform with d > 0, move the origin along the baseline
-// by the item width, then reverse the baseline direction.
+function hasReflectedBaseline({ transform, vertical }) {
+  const d = transform[3];
+  return (
+    !vertical && d > 0 && transform[0] * d - transform[1] * transform[2] < 0
+  );
+}
+
 function unmirrorTransform(transform, width) {
   const a = transform[0];
   const b = transform[1];
-  const c = transform[2];
-  const d = transform[3];
-  if (a * d - b * c >= 0 || d <= 0) {
-    return false;
-  }
+  // Move the origin along the baseline, then reverse the baseline direction.
   const scale = width / Math.hypot(a, b);
   transform[0] = -a;
   transform[1] = -b;
   transform[4] += a * scale;
   transform[5] += b * scale;
-  return true;
 }
 
 // The move across the baseline from the origin `from` to `to`, in page units,
@@ -368,7 +374,7 @@ function inferTracking(glyphs, start, end, threshold) {
       continue;
     }
     const gap = getGap(left, right) - left.charSpacing;
-    const value = Math.round(gap / GAP_STEP) * GAP_STEP;
+    const value = roundTextGap(gap);
     const bin = bins.get(value);
     if (bin) {
       bin.count++;
@@ -412,7 +418,7 @@ function inferTracking(glyphs, start, end, threshold) {
   return value > 0 && value < maxTracking && 2 * count >= samples ? value : 0;
 }
 
-function inferSpaces({ glyphs, spaceWidth }, fonts, font) {
+function inferSpaces({ glyphs, spaceWidth }, fonts, font, unmirrored) {
   for (let start = 0, end; start < glyphs.length; start = end) {
     end = start + 1;
     while (end < glyphs.length && !glyphs[end].trackingStart) {
@@ -440,8 +446,18 @@ function inferSpaces({ glyphs, spaceWidth }, fonts, font) {
       right.space = right.space
         ? gap > MIN_SPACE_GAP
         : adjustedGap > (pairTracking > 0 ? 0.8 : 1) * threshold;
-      if (right.space && adjustedGap > 0) {
-        fonts?.addSpaceGap(font, adjustedGap);
+      if (!fonts) {
+        continue;
+      }
+      if (!right.space) {
+        fonts.addKerning(
+          font,
+          (unmirrored ? right : left).unicode,
+          (unmirrored ? left : right).unicode,
+          adjustedGap
+        );
+      } else if (adjustedGap > 0) {
+        fonts.addSpaceGap(font, adjustedGap);
       }
     }
   }
@@ -467,16 +483,16 @@ function makeTextItem(
   );
 }
 
-function getTextParts(glyphs, first, last) {
+function getSpanText(glyphs, first, last, rtl, fixedSpaces) {
   const text = [glyphs[first].unicode];
   for (let i = first + 1; i <= last; i++) {
     const { space, unicode } = glyphs[i];
     if (space) {
-      text.push(" ");
+      text.push(fixedSpaces?.get(i)?.char ?? " ");
     }
     text.push(unicode);
   }
-  return text;
+  return (rtl ? text.reverse() : text).join("");
 }
 
 // Contextual shaping and mixed bidi need browser measurement.
@@ -486,7 +502,7 @@ function hasSimpleGlyphOrder({ str, dir }, parts, visualText) {
     : SIMPLE_TEXT.test(str) && str === visualText;
 }
 
-function widthFittedItem(item, { advances }, visualText) {
+function widthFittedItem(item, metrics, visualText) {
   const { str } = item;
   // Even with simple glyph order, mirroring, variation selectors or NFC
   // composition can change which glyphs the browser measures.
@@ -497,7 +513,7 @@ function widthFittedItem(item, { advances }, visualText) {
     !/\p{Variation_Selector}/u.test(visualText) &&
     visualText === visualText.normalize("NFC")
   ) {
-    const width = getTextAdvance(visualText, advances);
+    const width = getTextAdvance(visualText, metrics);
     if (width > 0) {
       item.textLayerAdvance = width / 1000;
     }
@@ -505,22 +521,165 @@ function widthFittedItem(item, { advances }, visualText) {
   return item;
 }
 
-function makeSpan(run, first, last, dir, metrics) {
-  const parts = getTextParts(run.glyphs, first, last);
-  const visualText = parts.join("");
-  const str = dir === "rtl" ? parts.reverse().join("") : visualText;
-  return widthFittedItem(
-    makeTextItem(run, first, last, str, dir),
-    metrics,
-    visualText
+// Check every glyph origin since many small gaps can add up.
+function spacingFits(
+  { glyphs, first, last, tolerance },
+  { letterSpacing, spaceWidth, fixedSpaces }
+) {
+  let error = 0;
+  for (let i = first + 1; i <= last; i++) {
+    const { space, delta, letterCount } = glyphs[i];
+    const gapError =
+      letterCount * letterSpacing +
+      (space ? (fixedSpaces?.get(i)?.advance ?? spaceWidth) : 0) -
+      delta;
+    // Averaging an unusual word gap across the line shifts the next word,
+    // even when later gaps bring the accumulated error back within tolerance.
+    // Give it a fixed-width space when it differs by more than half the budget.
+    if (space && Math.abs(gapError) > tolerance / 2) {
+      return false;
+    }
+    error += gapError;
+    if (Math.abs(error) > tolerance) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function fitSpacing(span, minSpacing, font) {
+  const { glyphs, first, last } = span;
+  const { spaceAdvance } = font;
+  let letters = 0,
+    spaces = 0,
+    letterDelta = 0,
+    wordDelta = 0,
+    wordLetters = 0;
+  for (let i = first + 1; i <= last; i++) {
+    const { space, delta, letterCount } = glyphs[i];
+    if (space) {
+      spaces++;
+      wordDelta += delta;
+      wordLetters += letterCount;
+    } else {
+      letters += letterCount;
+      letterDelta += delta;
+    }
+  }
+  const letterSpacing = letters ? letterDelta / letters : 0;
+  const spaceWidth = spaces
+    ? (wordDelta - wordLetters * letterSpacing) / spaces
+    : spaceAdvance;
+  const exact = { letterSpacing, spaceWidth };
+  const rounded = {
+    letterSpacing: Math.abs(letterSpacing) < minSpacing ? 0 : letterSpacing,
+    spaceWidth:
+      Math.abs(spaceWidth - spaceAdvance) < minSpacing
+        ? spaceAdvance
+        : spaceWidth,
+  };
+  if (spacingFits(span, rounded)) {
+    return rounded;
+  }
+  if (
+    (rounded.letterSpacing !== letterSpacing ||
+      rounded.spaceWidth !== spaceWidth) &&
+    spacingFits(span, exact)
+  ) {
+    return exact;
+  }
+  if (spaces <= 1) {
+    return null;
+  }
+  return (
+    (rounded.letterSpacing !== letterSpacing &&
+      fitUnevenSpaces(span, rounded.letterSpacing, minSpacing, font)) ||
+    fitUnevenSpaces(span, letterSpacing, minSpacing, font)
   );
 }
 
-function getBidiRun(run, onMirror) {
+function fitUnevenSpaces(span, letterSpacing, minSpacing, font) {
+  const { glyphs, first, last, tolerance } = span;
+  const { spaceAdvance } = font;
+  const gaps = [];
+  for (let i = first + 1; i <= last; i++) {
+    const { space, delta, letterCount } = glyphs[i];
+    if (space) {
+      gaps.push(delta - letterCount * letterSpacing);
+    }
+  }
+  gaps.sort((a, b) => a - b);
+  let spaceWidth = gaps[Math.floor(gaps.length / 2)];
+  if (Math.abs(spaceWidth - spaceAdvance) < minSpacing) {
+    spaceWidth = spaceAdvance;
+  }
+  const fixedSpaces = new Map();
+  const addedAdvances = new Map();
+  const spaceTolerance = tolerance / 2;
+  for (let i = first + 1; i <= last; i++) {
+    const { space, delta, letterCount } = glyphs[i];
+    if (!space) {
+      continue;
+    }
+    const gap = delta - letterCount * letterSpacing;
+    if (Math.abs(gap - spaceWidth) <= spaceTolerance) {
+      continue;
+    }
+    const fixed = reserveFixedSpace(gap, font, spaceTolerance, addedAdvances);
+    if (!fixed) {
+      return null;
+    }
+    fixedSpaces.set(i, fixed);
+  }
+  const spacing = { letterSpacing, spaceWidth, fixedSpaces };
+  return spacingFits(span, spacing) ? spacing : null;
+}
+
+// Compute the spacing the browser needs on top of the generated font's
+// advances to reach each glyph's position in the PDF.
+function measureGlyphGaps(glyphs, font, tolerance) {
+  const { kerning } = font;
+  const codePoints = [];
+  let previous, previousWidth, previousLastCodePoint, previousLength;
+  for (const glyph of glyphs) {
+    const { space, unicode } = glyph;
+    codePoints.length = 0;
+    const width = getTextAdvance(unicode, font, codePoints);
+    if (
+      !codePoints.length ||
+      !Number.isFinite(width) ||
+      unicode.includes(" ")
+    ) {
+      return false;
+    }
+    // A PDF font may draw the same character with two different widths.
+    // Letter spacing can fit the next origin but cannot size the glyph itself.
+    if (
+      codePoints.length === 1 &&
+      width > 0 &&
+      Math.abs(width - glyph.advance) > tolerance
+    ) {
+      glyph.textLayerAdvance = width / 1000;
+    }
+    if (previous) {
+      const kern = space
+        ? 0
+        : (kerning.get(getKerningKey(previousLastCodePoint, codePoints[0])) ??
+          0);
+      glyph.delta = glyph.offset - previous.offset - previousWidth - kern;
+      glyph.letterCount = previousLength + Number(space);
+    }
+    previous = glyph;
+    previousWidth = width;
+    previousLastCodePoint = codePoints.at(-1);
+    previousLength = codePoints.length;
+  }
+  return true;
+}
+
+function getBidiRun(run, unmirrored, onMirror) {
   const { glyphs, vertical } = run;
   const fullItem = makeTextItem(run, 0, glyphs.length - 1, "");
-  const unmirrored =
-    !vertical && unmirrorTransform(fullItem.transform, fullItem.width);
   // The glyphs tell bidi whether their Unicode is the shape to mirror.
   const parts = [];
   for (const glyph of glyphs) {
@@ -530,6 +689,7 @@ function getBidiRun(run, onMirror) {
     parts.push(glyph);
   }
   if (unmirrored) {
+    unmirrorTransform(fullItem.transform, fullItem.width);
     parts.reverse();
   }
   Object.assign(fullItem, bidi(parts, -1, vertical, onMirror));
@@ -541,44 +701,143 @@ function getBidiRun(run, onMirror) {
   };
 }
 
-function layoutRun({ run, item, text, unmirrored }, metrics, items) {
+function layoutRun({ run, item: fullItem, text, unmirrored }, font, items) {
+  const { glyphs, scale, vertical } = run;
+  const last = glyphs.length - 1;
+  const tolerance = POSITION_TOLERANCE / scale;
   const visualText = text.join("");
-  if (!hasSimpleGlyphOrder(item, text, visualText)) {
-    items.push(item);
+  if (!hasSimpleGlyphOrder(fullItem, text, visualText)) {
+    items.push(fullItem);
     return;
   }
-  const { glyphs } = run;
-  const { dir } = item;
+  if (unmirrored) {
+    items.push(widthFittedItem(fullItem, font, visualText));
+    return;
+  }
+  // If a glyph cannot be measured, only split at the wide gaps.
+  const fit = !vertical && measureGlyphGaps(glyphs, font, tolerance);
+
+  const { dir } = fullItem;
+  const rtl = dir === "rtl";
   const start = items.length;
-  let first = 0;
-  // A wide gap, e.g. between two table cells, starts a new span.
-  for (let i = 1; !unmirrored && i < glyphs.length; i++) {
-    const left = glyphs[i - 1];
-    const gap = glyphs[i].space ? getGap(left, glyphs[i]) : 0;
-    if (gap > MAX_INLINE_SPACE) {
+  const minSpacing = (1000 * MIN_CSS_SPACING) / fullItem.height;
+
+  const getSpacing = (first, end) =>
+    fitSpacing({ glyphs, first, last: end, tolerance }, minSpacing, font);
+
+  // Find a fitting prefix of what remains, preferably ending at a word
+  // boundary. Galloping and a loop keep many short spans cheap and shallow.
+  function appendFitted(first, end) {
+    let fails = end;
+    while (first <= end) {
+      let fits = first;
+      for (let step = 1; fits + step < fails; step *= 2) {
+        if (!getSpacing(first, fits + step)) {
+          fails = fits + step;
+          break;
+        }
+        fits += step;
+      }
+      while (fails - fits > 1) {
+        const middle = (fits + fails) >> 1;
+        if (getSpacing(first, middle)) {
+          fits = middle;
+        } else {
+          fails = middle;
+        }
+      }
+      let split = fits;
+      for (let i = fits; fits < end && i >= first; i--) {
+        if (glyphs[i + 1].space) {
+          if (i === fits || getSpacing(first, i)) {
+            split = i;
+          }
+          break;
+        }
+      }
+      emit(first, split, getSpacing(first, split));
+      first = split + 1;
+      fails = end + 1;
+    }
+  }
+
+  function append(first, end) {
+    const advance = fit && first === end && glyphs[first].textLayerAdvance;
+    const spacing = fit && !advance ? getSpacing(first, end) : undefined;
+    if (spacing === null) {
+      appendFitted(first, end);
+    } else {
+      emit(first, end, spacing, advance);
+    }
+  }
+
+  function emit(first, end, spacing, advance) {
+    const item =
+      first === 0 && end === last
+        ? fullItem
+        : makeTextItem(
+            run,
+            first,
+            end,
+            getSpanText(glyphs, first, end, rtl),
+            dir
+          );
+    if (spacing) {
+      const { letterSpacing, spaceWidth, fixedSpaces } = spacing;
+      item.letterSpacing = letterSpacing / 1000;
+      item.wordSpacing = (spaceWidth - font.spaceAdvance) / 1000;
+      if (fixedSpaces?.size) {
+        for (const { char, advance: width } of fixedSpaces.values()) {
+          font.advances.set(char.charCodeAt(0), width);
+        }
+        item.textLayerStr = getSpanText(glyphs, first, end, rtl, fixedSpaces);
+      }
+    } else if (advance) {
+      item.textLayerAdvance = advance;
+    } else {
+      widthFittedItem(
+        item,
+        font,
+        item === fullItem ? visualText : getSpanText(glyphs, first, end, false)
+      );
+    }
+
+    // Emit the measured gap at the start of each fitted span, whichever
+    // constraint caused the split.
+    if (first > 0 && glyphs[first].space) {
+      const left = glyphs[first - 1];
       items.push(
-        makeSpan(run, first, i - 1, dir, metrics),
         makeSpaceItem(
           run.transform,
           left.offset + left.advance,
-          gap * run.scale,
+          getGap(left, glyphs[first]) * scale,
           run.fontName,
           dir
         )
       );
+    }
+    items.push(item);
+  }
+  let first = 0;
+  for (let i = 1; i <= last; i++) {
+    const left = glyphs[i - 1],
+      right = glyphs[i];
+    if (
+      (fit && (left.textLayerAdvance || right.textLayerAdvance)) ||
+      (right.space && getGap(left, right) > MAX_INLINE_SPACE)
+    ) {
+      append(first, i - 1);
       first = i;
     }
   }
-  if (first === 0) {
-    items.push(widthFittedItem(item, metrics, visualText));
-    return;
-  }
-  items.push(makeSpan(run, first, glyphs.length - 1, dir, metrics));
-  if (dir === "rtl") {
-    for (let i = start, j = items.length - 1; i < j; i++, j--) {
-      const tmp = items[i];
-      items[i] = items[j];
-      items[j] = tmp;
+  append(first, last);
+  if (rtl) {
+    // Only reverse the items contributed by this run.
+    let end = items.length - 1;
+    for (let i = start; i < end; i++, end--) {
+      const item = items[i];
+      items[i] = items[end];
+      items[end] = item;
     }
   }
 }
@@ -609,9 +868,113 @@ function intersectRun(intersector, run) {
   }
 }
 
+function attachSpace(space, span, suffix, getMetrics) {
+  if (
+    span?.dir !== space.dir ||
+    span.letterSpacing === undefined ||
+    (suffix && span.hasEOL) ||
+    !hasSameAxes(space.transform, span.transform)
+  ) {
+    return false;
+  }
+  const atRight = suffix !== (space.dir === "rtl");
+  const left = atRight ? span : space;
+  const right = atRight ? space : span;
+  const transform = left.transform;
+  const a = transform[0],
+    b = transform[1];
+  const scale = Math.hypot(a, b);
+  const width = left.width / scale;
+  if (
+    Math.hypot(
+      right.transform[4] - transform[4] - a * width,
+      right.transform[5] - transform[5] - b * width
+    ) > EDGE_TOLERANCE
+  ) {
+    return false;
+  }
+  // A trailing gap includes the spacing after the last glyph and the space.
+  const gap =
+    1000 * (space.width / scale - (atRight ? 2 : 1) * span.letterSpacing);
+  if (gap < 0) {
+    return false;
+  }
+  const font = getMetrics(span.fontName);
+  const wordSpacing = (gap - font.spaceAdvance) / 1000;
+  const rendered = span.textLayerStr ?? span.str;
+  let renderedSpace = " ";
+  if (!rendered.includes(" ")) {
+    span.wordSpacing = wordSpacing;
+  } else if (
+    Math.abs(wordSpacing - span.wordSpacing) * scale >
+    MIN_CSS_SPACING
+  ) {
+    const fixed = reserveFixedSpace(
+      gap,
+      font,
+      (1000 * POSITION_TOLERANCE) / scale
+    );
+    if (!fixed) {
+      return false;
+    }
+    renderedSpace = fixed.char;
+  }
+  span.str = suffix ? span.str + " " : " " + span.str;
+  if (span.textLayerStr || renderedSpace !== " ") {
+    span.textLayerStr = suffix
+      ? rendered + renderedSpace
+      : renderedSpace + rendered;
+  }
+  if (!atRight) {
+    span.transform = space.transform;
+  }
+  span.width += space.width;
+  return true;
+}
+
+// Merge each lone space into an adjacent fitted span of the same direction,
+// preferably in the same marked content as the space.
+function compactSpaces(items, getMetrics) {
+  let previous, previousText;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.str === " " && item.dir !== "ttb" && !item.hasEOL) {
+      const next = items[i + 1];
+      const rtl = item.dir === "rtl";
+      const attach = (before, after) =>
+        rtl
+          ? attachSpace(item, after, false, getMetrics) ||
+            attachSpace(item, before, true, getMetrics)
+          : attachSpace(item, before, true, getMetrics) ||
+            attachSpace(item, after, false, getMetrics);
+      let attached = attach(previous, next);
+      if (!attached) {
+        // Marked-content boundaries can fall between a span and its space.
+        let j = i + 1;
+        while (j < items.length && items[j].str === undefined) {
+          j++;
+        }
+        attached = attach(
+          previous === previousText ? null : previousText,
+          j === i + 1 ? null : items[j]
+        );
+      }
+      if (attached) {
+        items[i] = null;
+        continue;
+      }
+    }
+    previous = item;
+    if (item.str !== undefined) {
+      previousText = item;
+    }
+  }
+}
+
 /**
- * Infers the word spaces of the runs. With the text layer fonts, buffers the
- * page to fit the spans to the advances of the generated fonts.
+ * Infers the word spaces of the runs. With the text layer fonts, also infers
+ * the font kerning and buffers the page to fit the spans to the advances of
+ * the generated fonts.
  */
 class TextExtraction {
   #chunks = [];
@@ -673,7 +1036,8 @@ class TextExtraction {
         continue;
       }
       const font = this.#fonts.get(run.fontName);
-      inferSpaces(run, fonts, font);
+      const unmirrored = hasReflectedBaseline(run);
+      inferSpaces(run, fonts, font, unmirrored);
       if (intersector) {
         intersectRun(intersector, run);
         continue;
@@ -682,6 +1046,7 @@ class TextExtraction {
       // generated font needs them too.
       items[i] = getBidiRun(
         run,
+        unmirrored,
         fonts &&
           ((glyph, unicode) => fonts.addGlyph(font, unicode, glyph.advance))
       );
@@ -697,8 +1062,7 @@ class TextExtraction {
     this.#sink?.enqueue({ ...chunk, items: laidOut }, laidOut.length);
   }
 
-  #layoutItems(items, getMetrics) {
-    const result = [];
+  #layoutItems(items, getMetrics, result = []) {
     for (const entry of items) {
       const { run } = entry;
       if (!run) {
@@ -731,27 +1095,37 @@ class TextExtraction {
     if (!fonts || this.#sink.isCancelled) {
       return;
     }
-    // The spans and the fonts use the same metrics.
+    // Fit all spans before serializing the fonts, since fitting can add
+    // fixed-width space glyphs to their advances.
     const metrics = new Map();
     const computeMetrics = font => fonts.getMetrics(font);
     const getFontMetrics = font =>
       metrics.getOrInsertComputed(font, computeMetrics);
     const getMetrics = name => getFontMetrics(this.#fonts.get(name));
-    for (const chunk of this.#chunks) {
-      chunk.items = this.#layoutItems(chunk.items, getMetrics);
-    }
+    const items = [];
+    const chunkEnds = this.#chunks.map(chunk => {
+      this.#layoutItems(chunk.items, getMetrics, items);
+      return items.length;
+    });
+    compactSpaces(items, getMetrics);
+
     const textLayerFonts = new Map();
     const build = font => fonts.build(font, getFontMetrics(font));
-    for (const chunk of this.#chunks) {
-      for (const [name, style] of Object.entries(chunk.styles)) {
+    let start = 0;
+    for (let i = 0; i < this.#chunks.length; i++) {
+      const chunk = this.#chunks[i];
+      for (const name of Object.keys(chunk.styles)) {
         const textLayerFont = textLayerFonts.getOrInsertComputed(
           this.#fonts.get(name),
           build
         );
         if (textLayerFont) {
-          style.textLayerFont = textLayerFont;
+          chunk.styles[name].textLayerFont = textLayerFont;
         }
       }
+      const end = chunkEnds[i];
+      chunk.items = items.slice(start, end).filter(Boolean);
+      start = end;
       this.#sink.enqueue(chunk, chunk.items.length);
     }
   }

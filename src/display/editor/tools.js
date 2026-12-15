@@ -3074,14 +3074,7 @@ class AnnotationEditorUIManager {
     this.disableUserSelect(true);
     this.#draggingEditors = new Map();
     for (const editor of this.#selectedEditors) {
-      this.#draggingEditors.set(editor, {
-        savedX: editor.x,
-        savedY: editor.y,
-        savedPageIndex: editor.pageIndex,
-        newX: 0,
-        newY: 0,
-        newPageIndex: -1,
-      });
+      this.#draggingEditors.set(editor, editor.dragState);
     }
   }
 
@@ -3095,72 +3088,71 @@ class AnnotationEditorUIManager {
       return false;
     }
     this.disableUserSelect(false);
-    const map = this.#draggingEditors;
+    const beforeDrag = this.#draggingEditors;
     this.#draggingEditors = null;
-    let mustBeAddedInUndoStack = false;
-
-    for (const [{ x, y, pageIndex }, value] of map) {
-      value.newX = x;
-      value.newY = y;
-      value.newPageIndex = pageIndex;
-      mustBeAddedInUndoStack ||=
-        x !== value.savedX ||
-        y !== value.savedY ||
-        pageIndex !== value.savedPageIndex;
-    }
-
-    if (!mustBeAddedInUndoStack) {
-      return false;
-    }
-
-    const move = (editor, x, y, pageIndex) => {
+    const move = (editor, state, fixPosition) => {
       if (this.#allEditors.has(editor.id)) {
         // The editor can be undone/redone on a page which is not visible (and
         // which potentially has no annotation editor layer), hence we need to
         // use the pageIndex instead of the parent.
-        const parent = this.#allLayers.get(pageIndex);
-        if (parent) {
-          editor._setParentAndPosition(parent, x, y);
-        } else {
-          editor.pageIndex = pageIndex;
-          editor.x = x;
-          editor.y = y;
-        }
+        const parent = this.#allLayers.get(state.pageIndex);
+        editor._setParentAndPosition(parent, state, fixPosition);
       }
     };
 
+    const moves = [];
+    for (const [editor, before] of beforeDrag) {
+      if (
+        editor.x === before.x &&
+        editor.y === before.y &&
+        editor.pageIndex === before.pageIndex
+      ) {
+        continue;
+      }
+      // Clamp the drop before saving it for redo.
+      move(editor, editor.dragState, /* fixPosition = */ true);
+      moves.push({ editor, before, after: editor.dragState });
+    }
+    if (moves.length === 0) {
+      return false;
+    }
+    // #2256 modified by ngx-extended-pdf-viewer
+    // #3076 modified by ngx-extended-pdf-viewer - added id field
+    // Report the drop now and every redo; undo stays silent.
+    const dispatchMoved = ({ editor, before, after }) => {
+      this._eventBus?.dispatch("annotation-editor-event", {
+        source: editor,
+        type: "moved",
+        page: after.pageIndex + 1,
+        editorType: editor.constructor.name,
+        id: editor.uid,
+        previousValue: {
+          x: before.x,
+          y: before.y,
+          page: before.pageIndex + 1,
+        },
+        value: {
+          x: after.x,
+          y: after.y,
+          page: after.pageIndex + 1,
+        },
+      });
+    };
+    moves.forEach(dispatchMoved);
+    // #2256 / #3076 end of modification by ngx-extended-pdf-viewer
+
+    const restore = key => {
+      for (const moveEntry of moves) {
+        move(moveEntry.editor, moveEntry[key]);
+      }
+    };
     this.addCommands({
       cmd: () => {
-        for (const [editor, { newX, newY, newPageIndex, savedX, savedY, savedPageIndex }] of map) { // #2256 modified by ngx-extended-pdf-viewer
-          move(editor, newX, newY, newPageIndex);
-          // #2256 modified by ngx-extended-pdf-viewer
-          // #3076 modified by ngx-extended-pdf-viewer - added id field
-          this._eventBus?.dispatch("annotation-editor-event", {
-            source: editor,
-            type: "moved",
-            page: newPageIndex + 1,
-            editorType: editor.constructor.name,
-            id: editor.uid,
-            previousValue: {
-              x: savedX,
-              y: savedY,
-              page: savedPageIndex + 1,
-            },
-            value: {
-              x: newX,
-              y: newY,
-              page: newPageIndex + 1,
-            },
-          });
-          // #2256 / #3076 end of modification by ngx-extended-pdf-viewer
-        }
+        restore("after");
+        moves.forEach(dispatchMoved); // #2256 modified by ngx-extended-pdf-viewer
       },
-      undo: () => {
-        for (const [editor, { savedX, savedY, savedPageIndex }] of map) {
-          move(editor, savedX, savedY, savedPageIndex);
-        }
-      },
-      mustExec: true,
+      undo: () => restore("before"),
+      mustExec: false,
     });
 
     return true;
@@ -3168,8 +3160,8 @@ class AnnotationEditorUIManager {
 
   /**
    * Drag the set of selected editors.
-   * @param {number} tx
-   * @param {number} ty
+   * @param {number} tx - x-translation in screen coordinates.
+   * @param {number} ty - y-translation in screen coordinates.
    */
   dragSelectedEditors(tx, ty) {
     if (!this.#draggingEditors) {

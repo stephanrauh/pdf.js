@@ -227,6 +227,11 @@ class HighlightEditor extends DrawingEditor {
   }
 
   /** @inheritdoc */
+  get _canChangeRotation() {
+    return false;
+  }
+
+  /** @inheritdoc */
   get _drawRotation() {
     // Text uses page coordinates; freehand uses editor rotation.
     return this._drawOutlines?.isFree ? this.rotation : 0;
@@ -364,11 +369,6 @@ class HighlightEditor extends DrawingEditor {
       return [["colorPicker", this._colorPicker]];
     }
     return super.toolbarButtons;
-  }
-
-  /** @inheritdoc */
-  fixAndSetPosition() {
-    return super.fixAndSetPosition(this._drawRotation);
   }
 
   /** @inheritdoc */
@@ -699,6 +699,16 @@ class HighlightEditor extends DrawingEditor {
   static _getDrawingTarget(parent, { target }) {
     // The event target can be a child of the text layer.
     return target.closest(".textLayer");
+  }
+
+  /** @inheritdoc */
+  static _getDrawingBox(parent) {
+    // Safari before 26.4 and Chrome before 128 can omit CSS zoom from
+    // getBoundingClientRect. Use the annotation editor layer's client rect
+    // instead of the zoomed text layer's rect.
+    // https://bugs.webkit.org/show_bug.cgi?id=300474
+    // https://crbug.com/967097
+    return parent.div.getBoundingClientRect();
   }
 
   /** @inheritdoc */
