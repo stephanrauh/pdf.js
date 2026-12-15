@@ -181,6 +181,118 @@ function getTextAdvance(text, metrics, codePoints) {
   return width;
 }
 
+/**
+ * Add to the metrics of a generated font the advances of some text drawn with
+ * another one, unless a character would get another advance.
+ * @param {object} target - See `TextLayerFonts.getMetrics`.
+ * @param {object} source - The metrics of the font drawing the text.
+ * @param {Array<object>} glyphs - The glyphs drawn with the source font.
+ * @returns {boolean} Whether the target font can draw the text.
+ */
+function mergeTextAdvances(target, source, glyphs) {
+  if (target === source) {
+    return true;
+  }
+  const { advances, advanceScale } = target;
+  // One unit in the coarser of the two fonts.
+  const tolerance =
+    (1000 * Math.max(advanceScale, source.advanceScale)) / UNITS_PER_EM;
+  const added = new Map();
+  for (const { unicode } of glyphs) {
+    for (const char of unicode) {
+      const codePoint = getAdvanceCodePoint(char);
+      if (added.has(codePoint)) {
+        continue;
+      }
+      const advance = source.advances.get(codePoint);
+      // The contextual forms have their own advances.
+      if (
+        advance === undefined ||
+        source.joining?.codePoints.has(codePoint) ||
+        target.joining?.codePoints.has(codePoint)
+      ) {
+        return false;
+      }
+      const current = advances.get(codePoint);
+      if (current === undefined) {
+        const quantized = quantizeAdvance(advance, advanceScale);
+        if (advance > MAX_ADVANCE * advanceScale || (!quantized && advance)) {
+          return false;
+        }
+        added.set(codePoint, quantized);
+      } else if (Math.abs(current - advance) > tolerance) {
+        return false;
+      }
+    }
+  }
+  for (const [codePoint, advance] of added) {
+    advances.set(codePoint, advance);
+  }
+  return true;
+}
+
+function getJoiningData(parts) {
+  const codePoints = [],
+    starts = [];
+  for (const part of parts) {
+    starts.push(codePoints.length);
+    for (const char of part.unicode ?? part) {
+      codePoints.push(char.codePointAt(0));
+    }
+  }
+  starts.push(codePoints.length);
+  return { codePoints, starts, forms: getJoiningForms(codePoints) };
+}
+
+/**
+ * @param {Array<object|string>} parts - Glyphs and spaces in logical RTL order.
+ * @param {object} metrics - See `TextLayerFonts.getMetrics`.
+ * @returns {number[]} The contextual advance of each part, including visual
+ *   kerning, or NaN if a character is missing.
+ */
+function getJoinedAdvances(parts, metrics) {
+  const { advances, kerning, joining } = metrics;
+  const { codePoints, starts, forms } = getJoiningData(parts);
+  const widths = [];
+  let right = -1;
+  for (let i = 0, j = 0; i < parts.length; i++) {
+    let width = 0;
+    for (; j < starts[i + 1]; j++) {
+      const codePoint = codePoints[j];
+      const char = String.fromCodePoint(codePoint);
+      if (isZeroWidth(char)) {
+        if (!advances.has(codePoint)) {
+          width = NaN;
+        }
+        continue;
+      }
+      const form = forms[j];
+      const ligature =
+        codePoint === LAM && forms[j + 1] === JoiningForm.FINAL
+          ? joining?.lamAlefs.get(getFormKey(codePoints[j + 1], form))
+          : undefined;
+      if (ligature !== undefined) {
+        width += ligature;
+        j++;
+        right = -1;
+        continue;
+      }
+      const left = getAdvanceCodePoint(char);
+      width +=
+        joining?.forms.get(getFormKey(codePoint, form)) ??
+        advances.get(left) ??
+        NaN;
+      // The generated RTL font's kerning pairs are in visual order.
+      if (right >= 0 && left !== 0x20) {
+        width += kerning.get(getKerningKey(left, right)) ?? 0;
+      }
+      right = left === 0x20 ? -1 : left;
+    }
+    widths.push(width);
+  }
+  return widths;
+}
+
 function createStats() {
   return {
     advances: new Map(),
@@ -373,7 +485,13 @@ function getJoiningSubstitutions(forms, lamAlefs, advances, advanceScale) {
     );
   }
   return rules.length
-    ? { rules, codePoints, length: getSubstitutionLength(getLookups(rules)) }
+    ? {
+        forms,
+        lamAlefs,
+        rules,
+        codePoints,
+        length: getSubstitutionLength(getLookups(rules)),
+      }
     : null;
 }
 
@@ -1044,15 +1162,7 @@ class TextLayerFonts {
    *   them, in logical order.
    */
   addJoiningForms(font, glyphs) {
-    const codePoints = [],
-      starts = [];
-    for (const glyph of glyphs) {
-      starts.push(codePoints.length);
-      for (const char of glyph.unicode ?? glyph) {
-        codePoints.push(char.codePointAt(0));
-      }
-    }
-    const forms = getJoiningForms(codePoints);
+    const { codePoints, starts, forms } = getJoiningData(glyphs);
     // Advance counts by form key of the letters, and of the lam-alefs by the
     // form key of their alef with the lam form.
     const joining = (this.#getStats(font).joining ??= {
@@ -1213,9 +1323,11 @@ class TextLayerFonts {
 export {
   addLigature,
   buildTextLayerFont,
+  getJoinedAdvances,
   getKerningKey,
   getTextAdvance,
   isZeroWidth,
+  mergeTextAdvances,
   reserveFixedSpace,
   roundTextGap,
   TextLayerFonts,
