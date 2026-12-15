@@ -13,6 +13,7 @@
  * limitations under the License.
  */
 
+import { AbortException, normalizeUnicode } from "../shared/util.js";
 import {
   addLigature,
   getKerningKey,
@@ -22,16 +23,19 @@ import {
   roundTextGap,
   TextLayerFonts,
 } from "./text_layer_font.js";
-import { AbortException } from "../shared/util.js";
-import { bidi } from "./bidi.js";
+import { bidi, getLogicalDirection, getVisualPositions } from "./bidi.js";
+import { stringToPDFString } from "./string_utils.js";
 
-// These scripts can be fitted using the generated font's advances and the
-// visual glyph order. Fullwidth digits and Kana prolonged sound marks have
-// script Common. Contextual and mixed-direction runs use width fitting.
+// Check printable ASCII before the larger Unicode set.
+const SIMPLE_ASCII = /^[\x20-\x7e]+$/;
+// Fit these scripts and script-independent characters using the generated
+// font's advances. Emoji presentation and variation selectors can change the
+// glyphs used by the browser.
 const SIMPLE_TEXT =
-  /^[ 0-9\u30fc\uff10-\uff19\uff70\p{sc=Latin}\p{sc=Greek}\p{sc=Cyrillic}\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\p{sc=Lao}\p{Mn}\p{P}\p{Sc}\p{Sm}\p{Sk}]+$/u;
+  /^[[ \p{scx=Latin}\p{scx=Greek}\p{scx=Cyrillic}\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Thai}\p{scx=Lao}[\p{scx=Common}&&[\p{L}\p{N}]]\p{Mn}\p{P}\p{S}]--[\p{Emoji_Presentation}\p{Variation_Selector}]]+$/v;
 const SIMPLE_RTL_TEXT =
   /^[ \ufb50-\ufdff\ufe70-\ufefc\p{sc=Hebr}\p{Mn}\p{P}]+$/u;
+const ARABIC_REGEXP = /\p{sc=Arabic}/u;
 const MIN_SPACE_GAP = 30;
 // Firefox rounds spacing below this size to zero at 100% zoom.
 const MIN_CSS_SPACING = 1 / 160;
@@ -97,6 +101,11 @@ function getSpaceThreshold(spaceWidth, leftAdvance, rightAdvance) {
   );
 }
 
+// A TJ can cancel a negative Tc, so the glyphs still touch.
+function isVisibleSpace(gap, charSpacing) {
+  return charSpacing >= 0 || gap > MIN_SPACE_THRESHOLD;
+}
+
 function hasSameAxes(left, right) {
   return (
     left[0] === right[0] &&
@@ -132,6 +141,143 @@ function getLineShift(from, fromRise, to, toRise, pa, pb, baselineLength) {
   return (dy * pa - dx * pb) / baselineLength;
 }
 
+function createActualTextState() {
+  return { emitted: false };
+}
+
+// The glyphs of a marked-content sequence with /ActualText are replaced by
+// one glyph drawing the replacement text, which is already in logical order.
+class ActualText {
+  #first = null;
+
+  #firstIsWhitespace = false;
+
+  #positions;
+
+  #start = 0;
+
+  #end = 0;
+
+  #state;
+
+  constructor(text, level, collectCenters, state = null) {
+    this.text = text;
+    this.level = level;
+    this.#state = state;
+    this.#positions = collectCenters ? { chars: [...text], centers: [] } : null;
+  }
+
+  addGlyph(
+    fontName,
+    transform,
+    rise,
+    advance,
+    charSpacing,
+    spaceWidth,
+    vertical,
+    isWhitespace
+  ) {
+    const axis = vertical ? 2 : 0;
+    const sign = vertical ? -1 : 1;
+    const a = sign * transform[axis],
+      b = sign * transform[axis + 1];
+    if (
+      (!a && !b) ||
+      !Number.isFinite(a) ||
+      !Number.isFinite(b) ||
+      !Number.isFinite(advance)
+    ) {
+      return;
+    }
+    if (this.#positions?.centers) {
+      const { chars, centers } = this.#positions;
+      if (centers.length === 2 * chars.length) {
+        this.#positions.centers = null;
+      } else {
+        // The middle of the glyph advance on its baseline, in page space.
+        const middle = advance / 2000;
+        centers.push(transform[4] + a * middle, transform[5] + b * middle);
+      }
+    }
+
+    const first = this.#first;
+    // Whitespace supplies a baseline until the first non-whitespace glyph.
+    if (!first || (this.#firstIsWhitespace && !isWhitespace)) {
+      this.#first = {
+        fontName,
+        transform: transform.slice(),
+        rise,
+        a,
+        b,
+        length: Math.hypot(a, b),
+        lengthSquared: a * a + b * b,
+        lineTolerance:
+          0.5 * Math.hypot(transform[2 - axis], transform[3 - axis]),
+        spaceWidth,
+        vertical,
+        charSpacing,
+      };
+      this.#firstIsWhitespace = isWhitespace;
+      this.#start = 0;
+      this.#end = Math.max(0, advance);
+      return;
+    }
+    // A span has one baseline: only the glyphs on the line of the first one
+    // give the extent of the replacement.
+    const projection = a * first.a + b * first.b;
+    if (
+      first.vertical !== vertical ||
+      projection <= 0 ||
+      Math.abs(
+        getLineShift(
+          first.transform,
+          first.rise,
+          transform,
+          rise,
+          first.a,
+          first.b,
+          first.length
+        )
+      ) > first.lineTolerance
+    ) {
+      return;
+    }
+    const offset =
+      (1000 *
+        ((transform[4] - first.transform[4]) * first.a +
+          (transform[5] - first.transform[5]) * first.b)) /
+      first.lengthSquared;
+    const scale = projection / first.lengthSquared;
+    this.#start = Math.min(this.#start, offset);
+    const end = offset + Math.max(0, advance * scale);
+    if (end >= this.#end) {
+      this.#end = end;
+      first.charSpacing = charSpacing * scale;
+    }
+  }
+
+  emit(textRuns) {
+    if (!this.#first || this.#state?.emitted) {
+      return;
+    }
+    // A whitespace replacement separates words like a whitespace glyph.
+    if (/^\s+$/.test(this.text)) {
+      textRuns.addSpace();
+    } else {
+      textRuns.addActualText(
+        this.#first,
+        this.text,
+        this.#start,
+        this.#end - this.#start,
+        this.#positions
+      );
+    }
+    if (this.#state) {
+      this.#state.emitted = true;
+    }
+  }
+}
+
 // The evaluator walks each content stream in PDF drawing order. A run retains
 // the cursor positions on one baseline and with one font and text transform.
 class TextRuns {
@@ -153,6 +299,10 @@ class TextRuns {
 
   #trackingStart = false;
 
+  // A run followed by text below its line, which ends the line unless some
+  // text comes back to its baseline.
+  #pendingBreak = null;
+
   constructor(emit) {
     this.#emit = emit;
   }
@@ -163,6 +313,38 @@ class TextRuns {
 
   resetTracking() {
     this.#trackingStart = true;
+  }
+
+  addActualText(
+    { fontName, transform, rise, charSpacing, spaceWidth, vertical },
+    unicode,
+    start,
+    advance,
+    positions
+  ) {
+    // The evaluator has already flushed the source run at the marked-content
+    // boundary. Keep this replacement in its own run too.
+    this.addGlyph(
+      fontName,
+      start ? transformAt(transform, start, vertical) : transform,
+      rise,
+      unicode,
+      /* isUnicodeVisual = */ false,
+      advance,
+      charSpacing,
+      spaceWidth,
+      vertical
+    );
+    const run = this.#run;
+    if (run) {
+      run.isActualText = true;
+      if (positions) {
+        run.actualTextPositions = positions;
+      }
+      // Single-character replacements can have their own advance too.
+      run.glyphs[0].ligature = run.hasLigatures = true;
+      this.flush();
+    }
   }
 
   addGlyph(
@@ -189,7 +371,8 @@ class TextRuns {
       return;
     }
 
-    let leadingSpace = null;
+    let leadingSpace = null,
+      pendingTolerance = 0;
     const prevRun = this.#prevRun;
     if (prevRun && prevRun.vertical !== vertical) {
       this.reset();
@@ -217,6 +400,7 @@ class TextRuns {
         pb,
         baselineLength
       );
+      const shift = Math.abs(lineShift);
       const height = Math.hypot(
         prevTransform[2 - axis],
         prevTransform[3 - axis]
@@ -228,7 +412,7 @@ class TextRuns {
         run &&
         sameFontAndAxes &&
         !this.#space &&
-        Math.abs(lineShift) <= height &&
+        shift <= height &&
         isZeroWidth(unicode)
       ) {
         // Keep the mark with its base for bidi and kerning. Preserve the
@@ -245,8 +429,24 @@ class TextRuns {
       const backwards =
         along < -POSITION_TOLERANCE ||
         gap + 1e-6 < Math.min(base.charSpacing, 0) - MAX_GLYPH_OVERLAP;
-      const newLine = Math.abs(lineShift) > height * (backwards ? 0.5 : 1);
-      if (newLine) {
+      const pending = this.#pendingBreak;
+      const returnsToLine =
+        pending &&
+        Math.abs(
+          getLineShift(
+            pending.transform,
+            pending.textRise,
+            transform,
+            textRise,
+            pending.transform[0],
+            pending.transform[1],
+            1000 * pending.before.scale
+          )
+        ) < pending.tolerance;
+      if (returnsToLine) {
+        this.#pendingBreak = null;
+      }
+      if (!returnsToLine && shift > height * (backwards ? 0.5 : 1)) {
         this.flush(true);
       } else if (
         !run ||
@@ -256,13 +456,28 @@ class TextRuns {
           baselineLength * 0.25
       ) {
         this.flush();
+        // A lower run that does not reach the previous baseline may be inline
+        // if later text returns to that baseline. The cross product tells us
+        // which side is below, even for rotated or reflected text.
+        if (
+          !vertical &&
+          !returnsToLine &&
+          !backwards &&
+          !prevRun.hasEOL &&
+          lineShift * (pa * prevTransform[3] - pb * prevTransform[2]) < 0 &&
+          shift > Math.hypot(transform[2], transform[3])
+        ) {
+          this.settlePendingBreak();
+          pendingTolerance = shift / 2;
+        }
         // A gap to a mirrored glyph isn't measured from its edge.
         if (
           !backwards &&
           a * pa + b * pb > 0 &&
           ((this.#space && gap > MIN_SPACE_GAP) ||
-            gap - base.charSpacing >
-              getSpaceThreshold(prevSpaceWidth, base.advance, advance))
+            (gap - base.charSpacing >
+              getSpaceThreshold(prevSpaceWidth, base.advance, advance) &&
+              isVisibleSpace(gap, base.charSpacing)))
         ) {
           leadingSpace = makeSpaceItem(
             prevTransform,
@@ -284,8 +499,18 @@ class TextRuns {
       leadingSpace,
       glyphs: [],
       hasLigatures: false,
+      isActualText: false,
       hasEOL: false,
     };
+    if (pendingTolerance) {
+      this.#pendingBreak = {
+        before: prevRun,
+        after: this.#run,
+        transform: this.#prevTransform.slice(),
+        textRise: this.#prevTextRise,
+        tolerance: pendingTolerance,
+      };
+    }
     const { glyphs, transform: start } = this.#run;
     const offset =
       ((x - start[4]) * a + (y - start[5]) * b) / (1000 * scale * scale);
@@ -342,7 +567,19 @@ class TextRuns {
     }
   }
 
+  settlePendingBreak() {
+    const pending = this.#pendingBreak;
+    if (pending) {
+      pending.before.hasEOL = true;
+      pending.after.leadingSpace = null;
+      this.#pendingBreak = null;
+    }
+  }
+
   flush(hasEOL = false) {
+    if (hasEOL) {
+      this.settlePendingBreak();
+    }
     const run = this.#run;
     if (run) {
       run.hasEOL = hasEOL;
@@ -363,6 +600,7 @@ class TextRuns {
   }
 
   reset() {
+    this.settlePendingBreak();
     this.flush();
     this.#prevRun = this.#prevGlyph = null;
     this.#space = false;
@@ -428,6 +666,9 @@ function inferTracking(glyphs, start, end, threshold) {
 }
 
 function inferSpaces({ glyphs, spaceWidth }, fonts, font, unmirrored) {
+  if (glyphs.length < 2) {
+    return;
+  }
   for (let start = 0, end; start < glyphs.length; start = end) {
     end = start + 1;
     while (end < glyphs.length && !glyphs[end].trackingStart) {
@@ -454,7 +695,8 @@ function inferSpaces({ glyphs, spaceWidth }, fonts, font, unmirrored) {
       // gap already encoded by the author.
       right.space = right.space
         ? gap > MIN_SPACE_GAP
-        : adjustedGap > (pairTracking > 0 ? 0.8 : 1) * threshold;
+        : adjustedGap > (pairTracking > 0 ? 0.8 : 1) * threshold &&
+          isVisibleSpace(gap, left.charSpacing);
       if (!fonts) {
         continue;
       }
@@ -510,8 +752,20 @@ function getSpanText(glyphs, first, last, rtl, fixedSpaces) {
 // Contextual shaping and mixed bidi need browser measurement.
 function hasSimpleGlyphOrder({ str, dir }, parts, visualText) {
   return dir === "rtl"
-    ? SIMPLE_RTL_TEXT.test(str) && str === parts.toReversed().join("")
-    : SIMPLE_TEXT.test(str) && str === visualText;
+    ? SIMPLE_RTL_TEXT.test(str) && isReversedText(str, parts)
+    : (SIMPLE_ASCII.test(str) || SIMPLE_TEXT.test(str)) && str === visualText;
+}
+
+function isReversedText(str, parts) {
+  let offset = 0;
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const part = parts[i];
+    if (!str.startsWith(part, offset)) {
+      return false;
+    }
+    offset += part.length;
+  }
+  return offset === str.length;
 }
 
 function widthFittedItem(item, metrics, visualText) {
@@ -690,9 +944,18 @@ function measureGlyphGaps(glyphs, first, last, font, tolerance) {
   return true;
 }
 
-function getBidiRun(run, unmirrored, onMirror) {
+function getBidiRun(run, unmirrored, fonts, font) {
   const { glyphs, vertical } = run;
   const fullItem = makeTextItem(run, 0, glyphs.length - 1, "");
+  if (unmirrored) {
+    unmirrorTransform(fullItem.transform, fullItem.width);
+  }
+  if (run.isActualText) {
+    const { unicode } = glyphs[0];
+    fullItem.str = unicode;
+    fullItem.dir = vertical ? "ttb" : getLogicalDirection(unicode);
+    return { run, item: fullItem, text: [unicode], unmirrored };
+  }
   // The glyphs tell bidi whether their Unicode is the shape to mirror.
   const parts = [];
   for (const glyph of glyphs) {
@@ -702,16 +965,22 @@ function getBidiRun(run, unmirrored, onMirror) {
     parts.push(glyph);
   }
   if (unmirrored) {
-    unmirrorTransform(fullItem.transform, fullItem.width);
     parts.reverse();
   }
+  // The text has the logical characters of the mirrored glyphs.
+  const onMirror =
+    fonts && ((glyph, unicode) => fonts.addGlyph(font, unicode, glyph.advance));
   Object.assign(fullItem, bidi(parts, -1, vertical, onMirror));
-  return {
-    run,
-    item: fullItem,
-    text: parts.map(part => part.unicode ?? part),
-    unmirrored,
-  };
+  const text = parts.map(part => part.unicode ?? part);
+  if (
+    fonts &&
+    fullItem.dir === "rtl" &&
+    ARABIC_REGEXP.test(fullItem.str) &&
+    isReversedText(fullItem.str, text)
+  ) {
+    fonts.addJoiningForms(font, parts.reverse());
+  }
+  return { run, item: fullItem, text, unmirrored };
 }
 
 function appendTextItem(run, first, item, items) {
@@ -926,17 +1195,36 @@ function intersectRun(intersector, run) {
   }
   const a = vertical ? -transform[2] : transform[0],
     b = vertical ? -transform[3] : transform[1];
-  for (const { unicode, offset, advance, space } of glyphs) {
-    if (space) {
-      intersector.addExtraChar(" ");
+  if (run.isActualText) {
+    const { unicode, offset, advance } = glyphs[0];
+    const { chars, centers } = run.actualTextPositions;
+    // Use source centers when there is one for each replacement character.
+    const useCenters = centers?.length === 2 * chars.length;
+    const positions =
+      vertical || chars.length === 1 ? null : getVisualPositions(unicode);
+    const step = advance / (1000 * chars.length);
+    const start = offset / 1000 + step / 2;
+    for (let i = 0, ii = chars.length; i < ii; i++) {
+      const j = positions?.[i] ?? i;
+      const middle = start + step * j;
+      intersector.addGlyph(
+        useCenters ? centers[2 * j] : transform[4] + a * middle,
+        useCenters ? centers[2 * j + 1] : transform[5] + b * middle,
+        chars[i]
+      );
     }
-    // The middle of the glyph advance on the baseline.
-    const middle = (offset + advance / 2) / 1000;
-    intersector.addGlyph(
-      transform[4] + a * middle,
-      transform[5] + b * middle,
-      unicode
-    );
+  } else {
+    for (const { unicode, offset, advance, space } of glyphs) {
+      if (space) {
+        intersector.addExtraChar(" ");
+      }
+      const middle = (offset + advance / 2) / 1000;
+      intersector.addGlyph(
+        transform[4] + a * middle,
+        transform[5] + b * middle,
+        unicode
+      );
+    }
   }
   if (run.hasEOL) {
     intersector.addExtraChar("\n");
@@ -1064,6 +1352,8 @@ class TextExtraction {
 
   #fonts = new Map();
 
+  #actualTextStates = null;
+
   #intersector;
 
   #sink;
@@ -1080,6 +1370,8 @@ class TextExtraction {
    * @param {boolean} [options.debugFonts]
    * @param {Intersector} [options.intersector] - Gets the glyphs instead of the
    *   sink.
+   * @param {Function} [options.loadStructActualText] - Calls a StructTreeRoot
+   *   ActualText getter with a /StructParents or /StructParent key.
    */
   constructor(
     sink,
@@ -1088,11 +1380,13 @@ class TextExtraction {
       buffered = false,
       debugFonts = false,
       intersector = null,
+      loadStructActualText = null,
     } = {}
   ) {
     this.#sink = sink;
     this.#intersector = intersector;
     this.#buffered = buffered || !!idFactory;
+    this.loadStructActualText = loadStructActualText;
     this.fonts = idFactory ? new TextLayerFonts(idFactory, debugFonts) : null;
   }
 
@@ -1100,6 +1394,41 @@ class TextExtraction {
     if (this.#sink?.isCancelled) {
       throw new AbortException("Text content stream cancelled.");
     }
+  }
+
+  createActualText(
+    replacement,
+    level,
+    enableNormalization,
+    structEntry = null
+  ) {
+    if (typeof replacement !== "string") {
+      return null;
+    }
+    // All sequences belonging to the same structure element share its state.
+    const state = structEntry
+      ? (this.#actualTextStates ??= new Map()).getOrInsertComputed(
+          structEntry,
+          createActualTextState
+        )
+      : null;
+    if (state?.emitted) {
+      return new ActualText("", level, false);
+    }
+    // Fit the replacement on one line and drop non-printing controls.
+    const text = stringToPDFString(replacement)
+      .replaceAll(/[\t\n\v\f\r\u0085\p{Zl}\p{Zp}]+/gu, " ")
+      .replaceAll(/\p{Cc}/gu, "");
+    // Preserve the drawn text for format-only replacements, e.g. a
+    // discretionary hyphen needed by Find.
+    return /^\p{Cf}+$/u.test(text)
+      ? null
+      : new ActualText(
+          enableNormalization ? normalizeUnicode(text) : text,
+          level,
+          !!this.#intersector,
+          state
+        );
   }
 
   collect(chunk) {
@@ -1116,20 +1445,18 @@ class TextExtraction {
         continue;
       }
       const font = this.#fonts.get(run.fontName);
+      if (fonts && run.isActualText) {
+        // Like a glyph drawing several characters.
+        const { unicode, advance } = run.glyphs[0];
+        fonts.addGlyph(font, unicode, advance);
+      }
       const unmirrored = hasReflectedBaseline(run);
       inferSpaces(run, fonts, font, unmirrored);
       if (intersector) {
         intersectRun(intersector, run);
         continue;
       }
-      // The text has the logical characters of the mirrored glyphs, hence the
-      // generated font needs them too.
-      items[i] = getBidiRun(
-        run,
-        unmirrored,
-        fonts &&
-          ((glyph, unicode) => fonts.addGlyph(font, unicode, glyph.advance))
-      );
+      items[i] = getBidiRun(run, unmirrored, fonts, font);
     }
     if (intersector) {
       return;

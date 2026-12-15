@@ -1945,6 +1945,9 @@ class PDFViewer {
       }
       viewer.append(spread);
     }
+    // Ensure that translation of the page container itself,
+    // and e.g. its page-label, is correct.
+    this.l10n.translateOnce(state.pages.map(pageView => pageView.div));
     this.l10n.resume();
 
     state.scrollDown = pageNumber >= state.previousPageNumber;
@@ -2181,23 +2184,6 @@ class PDFViewer {
     // #3069 end of modification by ngx-extended-pdf-viewer
   }
 
-  /**
-   * Recompute `this._location` when a panning invalidated it.
-   *
-   * It's normally refreshed on an animation frame, hence panning several times
-   * in a row, e.g. once per touch move, leaves it behind: restoring the
-   * position from it would then undo those pannings.
-   */
-  #refreshLocation() {
-    if (!this.#staleLocation) {
-      return;
-    }
-    const { first } = this._getVisiblePages();
-    if (first) {
-      this._updateLocation(first);
-    }
-  }
-
   #setScaleUpdatePages(
     newScale,
     newValue,
@@ -2234,14 +2220,16 @@ class PDFViewer {
 
     const postponeDrawing = drawingDelay >= 0 && drawingDelay < 1000;
 
-    // #3069 modified by ngx-extended-pdf-viewer
     // Bring `this._location` up to date with any panning before the pages take
     // the new scale: computing it afterwards would combine the new page
     // geometry with the old scroll position.
-    if (!noScroll) {
-      this.#refreshLocation();
+    if (!noScroll && this.#staleLocation) {
+      // Capture any panning since the last update before resizing the pages.
+      const { first } = this._getVisiblePages();
+      if (first) {
+        this._updateLocation(first);
+      }
     }
-    // #3069 end of modification by ngx-extended-pdf-viewer
 
     this.viewer.style.setProperty(
       "--scale-factor",
