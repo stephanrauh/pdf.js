@@ -2956,6 +2956,10 @@ appConfig: null,
       pagesOverview: this.pdfViewer.getPagesOverview(),
       // printContainer: this.appConfig.printContainer, // #2603 modified by ngx-extended-pdf-viewer
       printResolution: AppOptions.get("printResolution"),
+      optionalContentConfigPromise:
+        this.pdfViewer.optionalContentConfigPromise.then(config =>
+          config.getPrintConfig()
+        ),
       printAnnotationStoragePromise: this._printAnnotationStoragePromise,
       // #2943 modified by ngx-extended-pdf-viewer
       pageOrder: this.pageOrder,
@@ -3416,6 +3420,7 @@ appConfig: null,
         return;
       }
       modifiedPdfBytes = await pdfDocument.extractPages(pageInfos, copyLevels, {
+        printToPDF: this.externalServices.printToPDF,
         flatten,
         intent,
       });
@@ -3444,7 +3449,8 @@ appConfig: null,
     }
     const modifiedPdfBytes = await this.pdfDocument.extractPages(
       pageInfos,
-      copyLevels
+      copyLevels,
+      { printToPDF: this.externalServices.printToPDF }
     );
     if (!modifiedPdfBytes) {
       console.error(

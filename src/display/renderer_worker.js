@@ -21,7 +21,6 @@ import {
   setVerbosityLevel,
   warn,
 } from "../shared/util.js";
-import { initGPU, isGPUReady } from "./webgpu.js";
 import { createCanvasTrackers } from "./canvas_dependency_tracker.js";
 import { FontLoader } from "./font_loader.js";
 import { MessageHandler } from "../shared/message_handler.js";
@@ -30,6 +29,7 @@ import { OffscreenCanvasFactory } from "./offscreen_canvas_factory.js";
 import { OptionalContentConfig } from "./optional_content_config.js";
 import { PDFObjects } from "./pdf_objects.js";
 import { WorkerFilterFactory } from "./worker_filter_factory.js";
+import { yieldToEventLoop } from "./display_utils.js";
 
 const PARTIAL_FRAME_TIME = 500; // ms
 
@@ -50,19 +50,12 @@ class RendererMessageHandler {
     ownerDocument: globalThis,
   });
 
-  // Set for the document once a mesh pattern is received.
-  static #hasMeshPattern = false;
-
   static #objsMap = new Map();
 
   // Shared operator lists, keyed by page and list ids.
   static #operatorLists = new Map();
 
   static #renderTaskStates = new Map();
-
-  static #yieldChannel = null;
-
-  static #yieldResolvers = [];
 
   static {
     // Worker thread (and not Node.js)?
@@ -273,23 +266,9 @@ class RendererMessageHandler {
       }
       // The continuation may resolve synchronously; yield so cancellation
       // messages can be processed between slices.
-      await this.#yield();
+      await yieldToEventLoop();
     }
     return renderTaskState.operatorListIdx;
-  }
-
-  // Use messages to avoid the 4 ms minimum delay on nested timers.
-  static #yield() {
-    if (!this.#yieldChannel) {
-      this.#yieldChannel = new MessageChannel();
-      this.#yieldChannel.port1.onmessage = () => {
-        this.#yieldResolvers.shift()();
-      };
-    }
-    const { promise, resolve } = createPromiseCapability();
-    this.#yieldResolvers.push(resolve);
-    this.#yieldChannel.port2.postMessage(null);
-    return promise;
   }
 
   static #setupObjectHandler(handler) {
@@ -306,18 +285,11 @@ class RendererMessageHandler {
         return;
       }
       objectHandler.resolveCommonObject(id, type, exportedData);
-      // Type 3 shading patterns arrive as common objects.
-      if (type === "Pattern" && this.#commonObjs.get(id)[0] === "Mesh") {
-        this.#hasMeshPattern = true;
-      }
     });
 
     // The main thread drops objects for cleaned pages. This channel preserves
     // message order.
     handler.on("obj", ([id, pageProxyId, type, imageData]) => {
-      if (type === "Pattern" && imageData[0] === "Mesh") {
-        this.#hasMeshPattern = true;
-      }
       objectHandler.resolveObject(id, pageProxyId, type, imageData);
     });
 
@@ -337,10 +309,6 @@ class RendererMessageHandler {
 
       this.#enableHWA = data.enableHWA;
       this.#enableWebGPU = data.enableWebGPU;
-
-      if (this.#enableWebGPU) {
-        initGPU(); // Start early, so it overlaps with page loading.
-      }
     });
 
     if (typeof PDFJSDev === "undefined" || PDFJSDev.test("TESTING")) {
@@ -452,7 +420,11 @@ class RendererMessageHandler {
           objs,
           canvasFactory,
           filterFactory,
-          { optionalContentConfig, pixelRatio },
+          {
+            optionalContentConfig,
+            pixelRatio,
+            enableWebGPU: this.#enableWebGPU,
+          },
           annotationCanvases,
           /* pageColors = */ null,
           dependencyTracker,
@@ -488,14 +460,6 @@ class RendererMessageHandler {
         // A render task can be cleaned up before queued
         // ExecuteOperatorList messages for that task are processed.
         return { operatorListIdx, aborted: true };
-      }
-
-      // Patterns arrive before the operators that use them.
-      if (this.#hasMeshPattern && this.#enableWebGPU && !isGPUReady()) {
-        await initGPU();
-        if (renderTaskState.aborted) {
-          return { operatorListIdx, aborted: true };
-        }
       }
 
       renderTaskState.operatorListIdx = operatorListIdx;
@@ -577,7 +541,6 @@ class RendererMessageHandler {
     }
     this.#objsMap.clear();
     this.#operatorLists.clear();
-    this.#hasMeshPattern = false;
     this.#commonObjs.clear();
     this.#fontLoader.clear();
     // Isolate pending font loads from the next connection.

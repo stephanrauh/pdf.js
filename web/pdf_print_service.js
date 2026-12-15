@@ -104,6 +104,7 @@ class PDFPrintService {
       pagesOverview,
       // printContainer, // #2603 modified by ngx-extended-pdf-viewer
       printResolution,
+      optionalContentConfigPromise,
       printAnnotationStoragePromise = null,
       eventBus, // #588 modified by ngx-extended-pdf-viewer
       cspPolicyService, // #2362 modified by ngx-extended-pdf-viewer
@@ -121,9 +122,9 @@ class PDFPrintService {
     // #2943 modified by ngx-extended-pdf-viewer
     this.pageOrder = pageOrder || Array.from({length: pdfDocument.numPages}, (_, i) => i + 1);
     // #2943 end of modification by ngx-extended-pdf-viewer
-    this._optionalContentConfigPromise = pdfDocument.getOptionalContentConfig({
-      intent: "print",
-    });
+    this._optionalContentConfigPromise =
+      optionalContentConfigPromise ||
+      pdfDocument.getOptionalContentConfig({ intent: "print" });
     this._printAnnotationStoragePromise =
       printAnnotationStoragePromise || Promise.resolve();
     this.currentPage = -1;

@@ -31,7 +31,6 @@ import {
   RenderingIntentFlag,
   setVerbosityLevel,
   shadow,
-  TEXT_CONTENT_CHUNK_SIZE,
   unreachable,
   warn,
 } from "../shared/util.js";
@@ -49,7 +48,6 @@ import {
   LoopbackPort,
   StatTimer,
 } from "./api_utils.js";
-import { initGPU, isGPUReady } from "./webgpu.js";
 import { isDataScheme, isValidFetchUrl } from "./dom_utils.js";
 import { MessageHandler, wrapReason } from "../shared/message_handler.js";
 import {
@@ -158,10 +156,6 @@ const RENDERING_CANCELLED_TIMEOUT = 100; // ms
  * @property {boolean} [useWasm] - Attempt to use WebAssembly in order to
  *    improve e.g. image decoding performance.
  *    The default value is `true`.
- * @property {boolean} [stopAtErrors] - Reject certain promises, e.g.
- *   `getOperatorList`, `getTextContent`, and `RenderTask`, when the associated
- *   PDF data cannot be successfully parsed, instead of attempting to recover
- *   whatever possible of the data. The default value is `false`.
  * @property {boolean} [isOffscreenCanvasSupported] - Determines if we can use
  *   `OffscreenCanvas` in the worker. Primarily used to improve performance of
  *   image conversion/rendering.
@@ -283,7 +277,6 @@ function getDocument(src = {}) {
   const standardFontDataUrl = getFactoryUrlProp(rawStandardFontDataUrl);
   // #1292 end of modification by ngx-extended-pdf-viewer
   const wasmUrl = getFactoryUrlProp(src.wasmUrl);
-  const ignoreErrors = src.stopAtErrors !== true;
   const isOffscreenCanvasSupported =
     typeof src.isOffscreenCanvasSupported === "boolean"
       ? src.isOffscreenCanvasSupported
@@ -322,9 +315,6 @@ function getDocument(src = {}) {
       : DOMBinaryDataFactory);
   const enableHWA = src.enableHWA !== false;
   const enableWebGPU = src.enableWebGPU !== false;
-  if (enableWebGPU) {
-    initGPU(); // Initialize without delaying document loading.
-  }
   const useWasm = src.useWasm !== false;
   const pagesMapper = src.pagesMapper || new PagesMapper();
 
@@ -429,7 +419,7 @@ function getDocument(src = {}) {
     // #2995 end of modification by ngx-extended-pdf-viewer
     evaluatorOptions: {
       disableFontFace,
-      ignoreErrors,
+      ignoreErrors: true,
       isOffscreenCanvasSupported,
       isImageDecoderSupported,
       canvasMaxAreaInBytes,
@@ -1107,6 +1097,8 @@ class PDFDocumentProxy {
    *  This routes editor annotations when the viewer contains multiple copies
    *  of a source page.
    * @param {object} [options]
+   * @param {SaveDocumentParameters["printToPDF"]} [options.printToPDF] -
+   *   Generates appearances for edited annotations in the extracted pages.
    * @param {boolean | "non-forms"} [options.flatten] - Flatten extracted
    *   annotations; see {@link SaveDocumentParameters}. The default value is
    *   `false`.
@@ -1238,6 +1230,9 @@ class PDFDocumentProxy {
  *   content items in the items array of TextContent. The default is `true`.
  * @property {boolean} [enableNormalization] - When true the text is
  *   normalized in the worker-thread. The default is `true`.
+ * @property {boolean} [includeTextLayerFonts] - When true generate the fonts
+ *   used by {@link TextLayer}, and fit the text items to them. Only needed
+ *   for rendering a text layer. The default is `false`.
  */
 
 /**
@@ -1266,6 +1261,8 @@ class PDFDocumentProxy {
  * @property {number} [wordSpacing] - Additional word spacing, in em.
  * @property {number} [textLayerAdvance] - Advance of the text in the generated
  *   font, without the letter and word spacing, in em.
+ * @property {string} [textLayerLigature] - OpenType feature that selects the
+ *   glyph for this span in the generated font.
  * @property {string} [textLayerStr] - Text with fixed-width spaces for
  *   rendering with the generated font. It has the same length as `str`.
  */
@@ -1746,7 +1743,7 @@ class PDFPageProxy {
       pageColors,
       operationsFilter,
       rendererWorker: this._transport.rendererWorker,
-      waitForGPU: () => this._transport.waitForGPU(),
+      enableWebGPU: this._transport.enableWebGPU,
     });
 
     (intentState.renderTasks ||= new Set()).add(internalRenderTask);
@@ -1840,20 +1837,18 @@ class PDFPageProxy {
    * @param {getTextContentParameters} params - getTextContent parameters.
    * @returns {ReadableStream} Stream for reading text content chunks.
    */
-  streamTextContent({ enableMarkedContent, enableNormalization } = {}) {
-    return this._transport.messageHandler.sendWithStream(
-      "GetTextContent",
-      {
-        pageId: this.#pagesMapper.getPageId(this._pageIndex + 1) - 1,
-        pageIndex: this._pageIndex,
-        enableMarkedContent: enableMarkedContent !== false,
-        enableNormalization: enableNormalization !== false,
-      },
-      {
-        highWaterMark: TEXT_CONTENT_CHUNK_SIZE,
-        size: textContent => textContent.items.length,
-      }
-    );
+  streamTextContent({
+    enableMarkedContent,
+    enableNormalization,
+    includeTextLayerFonts,
+  } = {}) {
+    return this._transport.messageHandler.sendWithStream("GetTextContent", {
+      pageId: this.#pagesMapper.getPageId(this._pageIndex + 1) - 1,
+      pageIndex: this._pageIndex,
+      enableMarkedContent: enableMarkedContent !== false,
+      enableNormalization: enableNormalization !== false,
+      includeTextLayerFonts: includeTextLayerFonts === true,
+    });
   }
 
   /**
@@ -1886,7 +1881,9 @@ class PDFPageProxy {
       }
       textContent.lang ??= value.lang;
       Object.assign(textContent.styles, value.styles);
-      textContent.items.push(...value.items);
+      for (const item of value.items) {
+        textContent.items.push(item);
+      }
     }
     return textContent;
   }
@@ -2453,8 +2450,6 @@ class WorkerTransport {
 
   #fullReader = null;
 
-  #hasMeshPattern = false;
-
   #methodPromises = new Map();
 
   #networkStream = null;
@@ -2469,7 +2464,9 @@ class WorkerTransport {
 
   #passwordCapability = null;
 
-  #printToPDF = null;
+  #printToPDFCallbacks = new Map();
+
+  #printToPDFId = 0;
 
   constructor(
     messageHandler,
@@ -2489,6 +2486,7 @@ class WorkerTransport {
       styleElement: params.styleElement,
     });
     this.rendererWorker = params.rendererWorker;
+    this.enableWebGPU = params.enableWebGPU;
     this.loadingParams = params.loadingParams;
     this._params = params;
 
@@ -2905,10 +2903,6 @@ class WorkerTransport {
 
       if (!this.commonObjs.has(id)) {
         objectHandler.resolveCommonObject(id, type, exportedData);
-        // Patterns in Type 3 fonts use common objects.
-        if (type === "Pattern" && this.commonObjs.get(id)[0] === "Mesh") {
-          this.#hasMeshPattern = true;
-        }
       }
       return null;
     });
@@ -2918,10 +2912,6 @@ class WorkerTransport {
         // Ignore any pending requests if the worker was terminated.
         return;
       }
-      if (type === "Pattern" && imageData[0] === "Mesh") {
-        this.#hasMeshPattern = true;
-      }
-
       if (objectHandler.resolveObject(id, pageProxyId, type, imageData)) {
         this.rendererWorker?.sendObj(id, pageProxyId, type, imageData);
       }
@@ -2952,12 +2942,34 @@ class WorkerTransport {
       typeof PDFJSDev === "undefined" ||
       PDFJSDev.test("TESTING || MOZCENTRAL")
     ) {
-      messageHandler.on("PrintToPDF", data => this.#printToPDF?.(data) ?? null);
+      messageHandler.on(
+        "PrintToPDF",
+        ({ id, entries }) =>
+          this.#printToPDFCallbacks.get(id)?.(entries) ?? null
+      );
     }
   }
 
   getData() {
     return this.messageHandler.sendWithPromise("GetData", null);
+  }
+
+  #sendSaveRequest(action, data, transfer, printToPDF) {
+    if (
+      (typeof PDFJSDev === "undefined" ||
+        PDFJSDev.test("TESTING || MOZCENTRAL")) &&
+      printToPDF &&
+      data.annotationStorage
+    ) {
+      data.printToPDFId = ++this.#printToPDFId;
+      this.#printToPDFCallbacks.set(data.printToPDFId, printToPDF);
+    }
+    return this.messageHandler
+      .sendWithPromise(action, data, transfer)
+      .finally(() => {
+        this.#printToPDFCallbacks.delete(data.printToPDFId);
+        this.annotationStorage.resetModified();
+      });
   }
 
   // #2943 modified by ngx-extended-pdf-viewer
@@ -2974,39 +2986,27 @@ class WorkerTransport {
       );
     }
     const { map, transfer } = this.annotationStorage.serializable;
-    if (
-      typeof PDFJSDev === "undefined" ||
-      PDFJSDev.test("TESTING || MOZCENTRAL")
-    ) {
-      this.#printToPDF = printToPDF;
-    }
-
-    return this.messageHandler
-      .sendWithPromise(
-        "SaveDocument",
-        {
-          isPureXfa: !!this._htmlForXfa,
-          numPages: this._numPages,
-          annotationStorage: map,
-          supportsPrintToPDF: this.#printToPDF !== null,
-          filename: this.#fullReader?.filename ?? null,
-          flatten,
-          intent: this.#getFlattenIntent(intent),
-          pageOrder, // #2943 modified by ngx-extended-pdf-viewer
-        },
-        transfer
-      )
-      .finally(() => {
-        this.#printToPDF = null;
-        this.annotationStorage.resetModified();
-      });
+    return this.#sendSaveRequest(
+      "SaveDocument",
+      {
+        isPureXfa: !!this._htmlForXfa,
+        numPages: this._numPages,
+        annotationStorage: map,
+        filename: this.#fullReader?.filename ?? null,
+        flatten,
+        intent: this.#getFlattenIntent(intent),
+        pageOrder, // #2943 modified by ngx-extended-pdf-viewer
+      },
+      transfer,
+      printToPDF
+    );
   }
   // #2943 end of modification by ngx-extended-pdf-viewer
 
   extractPages(
     pageInfos,
     copyLevels = null,
-    { flatten = false, intent = "print" } = {}
+    { printToPDF = null, flatten = false, intent = "print" } = {}
   ) {
     const params = {
       pageInfos,
@@ -3063,21 +3063,7 @@ class WorkerTransport {
       }
       params.annotationStorage = map;
     }
-    return this.messageHandler
-      .sendWithPromise("ExtractPages", params, transfer)
-      .finally(() => {
-        this.annotationStorage.resetModified();
-      });
-  }
-
-  /**
-   * @returns {Promise<boolean> | null} GPU initialization result, or null if
-   *   no wait is needed.
-   */
-  waitForGPU() {
-    return this._params.enableWebGPU && this.#hasMeshPattern && !isGPUReady()
-      ? initGPU()
-      : null;
+    return this.#sendSaveRequest("ExtractPages", params, transfer, printToPDF);
   }
 
   getPage(pageNumber) {
@@ -3430,8 +3416,6 @@ class InternalRenderTask {
 
   #rendererTask = null;
 
-  #waitForGPU = null;
-
   capability = createPromiseCapability();
 
   static #canvasInUse = new WeakSet();
@@ -3452,7 +3436,7 @@ class InternalRenderTask {
     pageColors = null,
     operationsFilter = null,
     rendererWorker = null,
-    waitForGPU = null,
+    enableWebGPU = false,
   }) {
     this.callback = callback;
     this.params = params;
@@ -3481,7 +3465,7 @@ class InternalRenderTask {
     this._canvas = params.canvas;
     this._canvasContext = params.canvas ? null : params.canvasContext;
     this._operationsFilter = operationsFilter;
-    this.#waitForGPU = waitForGPU;
+    this.enableWebGPU = enableWebGPU;
 
     this.#rendererTask =
       rendererWorker?.createRenderTask({
@@ -3590,7 +3574,11 @@ class InternalRenderTask {
         this.objs,
         this.canvasFactory,
         this.filterFactory,
-        { optionalContentConfig, pixelRatio: OutputScale.pixelRatio },
+        {
+          optionalContentConfig,
+          pixelRatio: OutputScale.pixelRatio,
+          enableWebGPU: this.enableWebGPU,
+        },
         this.annotationCanvasMap,
         this.pageColors,
         dependencyTracker,
@@ -3670,16 +3658,6 @@ class InternalRenderTask {
   async _next() {
     if (this.cancelled) {
       return;
-    }
-    if (!this.#rendererTask) {
-      // Pattern messages precede their operators.
-      const gpuPromise = this.#waitForGPU?.();
-      if (gpuPromise) {
-        await gpuPromise;
-        if (this.cancelled) {
-          return;
-        }
-      }
     }
     const { operatorList } = this;
     const { lastChunk } = operatorList;

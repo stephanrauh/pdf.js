@@ -796,8 +796,8 @@ class FreeTextEditor extends AnnotationEditor {
     }
   }
 
-  #serializeContent() {
-    return this.#content.replaceAll("\xa0", " ");
+  static #serializeContent(content) {
+    return content.replaceAll("\xa0", " ");
   }
 
   static #deserializeContent(content) {
@@ -847,7 +847,7 @@ class FreeTextEditor extends AnnotationEditor {
         annotationType: AnnotationEditorType.FREETEXT,
         color: Array.from(fontColor),
         fontSize,
-        value: textContent.join("\n"),
+        value: FreeTextEditor.#serializeContent(textContent.join("\n")),
         position: textPosition,
         pageIndex: pageNumber - 1,
         rect: rect.slice(0),
@@ -905,14 +905,38 @@ class FreeTextEditor extends AnnotationEditor {
     const serialized = Object.assign(super.serialize(isForCopying, context), {
       color,
       fontSize: this.#fontSize,
-      value: this.#serializeContent(),
+      value: FreeTextEditor.#serializeContent(this.#content),
     });
+    if (!isForCopying && this.annotationElementId) {
+      const {
+        value,
+        fontSize,
+        color: initialColor,
+        pageIndex,
+        rect,
+      } = this._initialData;
+      serialized.appearanceChanged =
+        serialized.value !== value ||
+        serialized.fontSize !== fontSize ||
+        color.some((c, i) => c !== initialColor[i]);
+      if (!serialized.appearanceChanged) {
+        if (
+          !this.hasEditedComment &&
+          !this._hasBeenMoved &&
+          serialized.pageIndex === pageIndex
+        ) {
+          return null;
+        }
+        // Keep the original appearance at its original size.
+        serialized.rect = this._getTranslatedRect(rect);
+      }
+    }
+
     // #3116 modified by ngx-extended-pdf-viewer
     // Skip the hasEdited check when serializing a copy. Otherwise, the comment
     // would disappear from the serialized data after a save-load-save cycle.
     this.addComment(serialized, this._isCopy);
     // #3116 end of modification by ngx-extended-pdf-viewer
-
     if (isForCopying) {
       // #3076 modified by ngx-extended-pdf-viewer
       // When exporting (includeId=true), add ID even when copying
@@ -923,33 +947,15 @@ class FreeTextEditor extends AnnotationEditor {
       }
       // #3076 end of modification by ngx-extended-pdf-viewer
       serialized.isCopy = true;
-      return serialized;
+    } else {
+      // #3076 modified by ngx-extended-pdf-viewer
+      // Use uid instead of annotationElementId to provide unique IDs for both
+      // existing annotations (annotationElementId) and new annotations (this.id)
+      serialized.id = this.uid;
+      // #3076 end of modification by ngx-extended-pdf-viewer
     }
-
-    if (this.annotationElementId && !this.#hasElementChanged(serialized)) {
-      return null;
-    }
-
-    // #3076 modified by ngx-extended-pdf-viewer
-    // Use uid instead of annotationElementId to provide unique IDs for both
-    // existing annotations (annotationElementId) and new annotations (this.id)
-    serialized.id = this.uid;
-    // #3076 end of modification by ngx-extended-pdf-viewer
 
     return serialized;
-  }
-
-  #hasElementChanged(serialized) {
-    const { value, fontSize, color, pageIndex } = this._initialData;
-
-    return (
-      this.hasEditedComment ||
-      this._hasBeenMoved ||
-      serialized.value !== value ||
-      serialized.fontSize !== fontSize ||
-      serialized.color.some((c, i) => c !== color[i]) ||
-      serialized.pageIndex !== pageIndex
-    );
   }
 
   /** @inheritdoc */

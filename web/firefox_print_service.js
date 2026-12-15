@@ -132,6 +132,7 @@ class FirefoxPrintService {
     pagesOverview,
     printContainer,
     printResolution,
+    optionalContentConfigPromise,
     printAnnotationStoragePromise = null,
     // #2943 modified by ngx-extended-pdf-viewer
     pageOrder = null,
@@ -144,9 +145,9 @@ class FirefoxPrintService {
     // #2943 modified by ngx-extended-pdf-viewer
     this.pageOrder = pageOrder || Array.from({length: pdfDocument.numPages}, (_, i) => i + 1);
     // #2943 end of modification by ngx-extended-pdf-viewer
-    this._optionalContentConfigPromise = pdfDocument.getOptionalContentConfig({
-      intent: "print",
-    });
+    this._optionalContentConfigPromise =
+      optionalContentConfigPromise ||
+      pdfDocument.getOptionalContentConfig({ intent: "print" });
     this._printAnnotationStoragePromise =
       printAnnotationStoragePromise || Promise.resolve();
   }

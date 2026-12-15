@@ -118,17 +118,6 @@ const PatternType = {
   SHADING: 2,
 };
 
-// Optionally avoid sending individual, or very few, text chunks to reduce
-// `postMessage` overhead with ReadableStream (see issue 13962).
-//
-// PLEASE NOTE: This value should *not* be too large (it's used as a lower limit
-// in `enqueueChunk`), since that would cause streaming of textContent to become
-// essentially useless in practice by sending all (or most) chunks at once.
-// Also, a too large value would (indirectly) affect the main-thread `textLayer`
-// building negatively by forcing all textContent to be handled at once, which
-// could easily end up hurting *overall* performance (e.g. rendering as well).
-const TEXT_CHUNK_BATCH_SIZE = 10;
-
 // The page-space rise offset of the text drawn without Ts.
 const NO_TEXT_RISE = Object.freeze([0, 0]);
 
@@ -861,7 +850,7 @@ class PartialEvaluator {
     }
   }
 
-  async #createTransferMap(fn) {
+  async _createTransferMap(fn) {
     const transferFn = await this._pdfFunctionFactory.create(fn),
       tmp = new Float32Array(1);
     return Uint8Array.from({ length: 256 }, (_, i) => {
@@ -890,7 +879,7 @@ class PartialEvaluator {
     // we will build a map of integer values in range 0..255 to be fast.
     const transferObj = smask.get("TR");
     if (isPDFFunction(transferObj)) {
-      smaskOptions.transferMap = await this.#createTransferMap(transferObj);
+      smaskOptions.transferMap = await this._createTransferMap(transferObj);
     }
 
     return this.buildFormXObject(
@@ -930,7 +919,7 @@ class PartialEvaluator {
       } else if (!isPDFFunction(transferObj)) {
         return null; // Not a valid transfer function object.
       }
-      transferMaps.push(await this.#createTransferMap(transferObj));
+      transferMaps.push(await this._createTransferMap(transferObj));
       numEffectfulFns++;
     }
 
@@ -2490,8 +2479,9 @@ class PartialEvaluator {
       }
     }
 
-    async function handleSetFont(fontName, fontRef) {
-      const translated = await self.loadFont(
+    function handleSetFont(fontName, fontRef, fontSize) {
+      textState.fontSize = fontSize;
+      const fontPromise = self.loadFont(
         fontName,
         fontRef,
         resources,
@@ -2501,9 +2491,16 @@ class PartialEvaluator {
         seenRefs
       );
 
-      textState.loadedName = translated.loadedName;
-      textState.font = translated.font;
-      textState.fontMatrix = translated.font.fontMatrix || FONT_IDENTITY_MATRIX;
+      // `loadFont` returns the cached promise of an already loaded font.
+      if (fontPromise === textState.fontPromise) {
+        return null;
+      }
+      return fontPromise.then(({ loadedName, font }) => {
+        textState.fontPromise = fontPromise;
+        textState.loadedName = loadedName;
+        textState.font = font;
+        textState.fontMatrix = font.fontMatrix || FONT_IDENTITY_MATRIX;
+      });
     }
 
     // Line-positioning operators replace the text position and start a new
@@ -2644,15 +2641,11 @@ class PartialEvaluator {
       }
     }
 
-    function enqueueChunk(batch = false) {
-      const length = textContent.items.length;
-      if (length === 0) {
+    function collectTextContent() {
+      if (textContent.items.length === 0) {
         return;
       }
-      if (batch && length < TEXT_CHUNK_BATCH_SIZE) {
-        return;
-      }
-      textExtraction.enqueue(textContent, length);
+      textExtraction.collect(textContent);
       textContent.items = [];
       textContent.styles = Object.create(null);
     }
@@ -2661,8 +2654,8 @@ class PartialEvaluator {
 
     return new Promise(function promiseBody(resolve, reject) {
       const next = function (promise) {
-        enqueueChunk(/* batch = */ true);
-        Promise.all([promise, textExtraction.ready]).then(function () {
+        collectTextContent();
+        promise.then(function () {
           try {
             promiseBody(resolve, reject);
           } catch (ex) {
@@ -2671,6 +2664,7 @@ class PartialEvaluator {
         }, reject);
       };
       task.ensureNotTerminated();
+      textExtraction.ensureNotCancelled();
       timeSlotManager.reset();
 
       const operation = {};
@@ -2697,21 +2691,16 @@ class PartialEvaluator {
 
         switch (fn | 0) {
           case OPS.setFont:
-            // Optimization to ignore multiple identical Tf commands.
-            const fontNameArg = args[0].name,
-              fontSizeArg = args[1];
-            if (
-              textState.font &&
-              fontNameArg === textState.fontName &&
-              fontSizeArg === textState.fontSize
-            ) {
-              break;
+            const fontUpdate = handleSetFont(
+              /* fontName = */ args[0].name,
+              /* fontRef = */ null,
+              /* fontSize = */ args[1]
+            );
+            if (fontUpdate) {
+              next(fontUpdate);
+              return;
             }
-
-            textState.fontName = fontNameArg;
-            textState.fontSize = fontSizeArg;
-            next(handleSetFont(fontNameArg, null));
-            return;
+            break;
           case OPS.setTextRise:
             textState.textRise = args[0];
             break;
@@ -2876,9 +2865,8 @@ class PartialEvaluator {
                     ? `_x${dict.objId}`
                     : markedContentScope;
 
-                // Enqueue the `textContent` chunk before parsing the /Form
-                // XObject.
-                enqueueChunk();
+                // Collect the preceding text before parsing the /Form XObject.
+                collectTextContent();
                 const { chunkCount } = textExtraction;
 
                 self
@@ -2929,7 +2917,7 @@ class PartialEvaluator {
             }
 
             next(
-              new Promise(function (resolveGState, rejectGState) {
+              new Promise(function (resolveGState) {
                 if (!isValidName) {
                   throw new FormatError("GState must be referred to by name.");
                 }
@@ -2956,11 +2944,12 @@ class PartialEvaluator {
                 }
                 textRuns.flush();
 
-                textState.fontName = null;
-                textState.fontSize = gStateFont[1];
-                handleSetFont(null, gStateFont[0]).then(
-                  resolveGState,
-                  rejectGState
+                resolveGState(
+                  handleSetFont(
+                    /* fontName = */ null,
+                    /* fontRef = */ gStateFont[0],
+                    /* fontSize = */ gStateFont[1]
+                  )
                 );
               }).catch(reason => {
                 if (reason instanceof AbortException) {
@@ -3017,11 +3006,6 @@ class PartialEvaluator {
             }
             break;
         } // switch
-        if (textContent.items.length >= textExtraction.desiredSize) {
-          // Wait for ready, if we reach highWaterMark.
-          stop = true;
-          break;
-        }
       } // while
       if (stop) {
         next(deferred);
@@ -3029,7 +3013,7 @@ class PartialEvaluator {
       }
       textRuns.flush();
       closePendingMarkedContentItems();
-      enqueueChunk();
+      collectTextContent();
       resolve();
     }).catch(reason => {
       if (reason instanceof AbortException) {
@@ -3044,7 +3028,7 @@ class PartialEvaluator {
 
         textRuns.flush();
         closePendingMarkedContentItems();
-        enqueueChunk();
+        collectTextContent();
         return;
       }
       throw reason;
@@ -4403,8 +4387,8 @@ class TranslatedFont {
         for (const dependency of operatorList.dependencies) {
           type3Dependencies.add(dependency);
         }
-      } catch {
-        warn(`Type3 font resource "${key}" is not available.`);
+      } catch (ex) {
+        warn(`Type3 font resource "${key}" is not available: "${ex}".`);
         charProcOperatorList.set(key, new OperatorList().getIR());
       }
     }
@@ -4550,7 +4534,7 @@ class StateManager {
 class TextState {
   ctm = new Float32Array(IDENTITY_MATRIX);
 
-  fontName = null;
+  fontPromise = null;
 
   fontSize = 0;
 
@@ -4932,4 +4916,4 @@ class EvaluatorPreprocessor {
   }
 }
 
-export { EvaluatorPreprocessor, PartialEvaluator };
+export { EvalState, EvaluatorPreprocessor, PartialEvaluator };
