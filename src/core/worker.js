@@ -937,9 +937,30 @@ class WorkerMessageHandler {
       ];
       const promises = [];
 
+      const newAnnotationsByPage = !isPureXfa
+        ? getNewAnnotationsMap(annotationStorage)
+        : null;
+      const [stream, acroForm, acroFormRef, startXRef, xref, _structTreeRoot] =
+        await Promise.all(globalPromises);
+
+      let changes;
+      if (
+        (typeof PDFJSDev === "undefined" ||
+          PDFJSDev.test("TESTING || MOZCENTRAL")) &&
+        !isPureXfa &&
+        printToPDFId
+      ) {
+        changes = await generateAppearances(
+          printToPDFId,
+          annotationStorage.values(),
+          xref
+        );
+      }
+      changes ||= new RefMap();
+
       // #2943 modified by ngx-extended-pdf-viewer
+      // Runs after `changes` exists: upstream now creates it lazily, above.
       if (Array.isArray(pageOrder)) {
-        const xref = await manager.ensureDoc("xref");
         // #2995 modified by ngx-extended-pdf-viewer
         const catalog = new Catalog(manager, xref, {
           enableOpenActionJavaScript: manager.enableOpenActionJavaScript,
@@ -968,27 +989,6 @@ class WorkerMessageHandler {
         changes.put(pagesRef, { data: newPagesDict });
       }
       // #2943 end of modification by ngx-extended-pdf-viewer
-
-      const newAnnotationsByPage = !isPureXfa
-        ? getNewAnnotationsMap(annotationStorage)
-        : null;
-      const [stream, acroForm, acroFormRef, startXRef, xref, _structTreeRoot] =
-        await Promise.all(globalPromises);
-
-      let changes;
-      if (
-        (typeof PDFJSDev === "undefined" ||
-          PDFJSDev.test("TESTING || MOZCENTRAL")) &&
-        !isPureXfa &&
-        printToPDFId
-      ) {
-        changes = await generateAppearances(
-          printToPDFId,
-          annotationStorage.values(),
-          xref
-        );
-      }
-      changes ||= new RefMap();
 
       const catalogRef = xref.trailer.getRaw("Root") || null;
       let structTreeRoot;
