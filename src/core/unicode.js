@@ -13,41 +13,246 @@
  * limitations under the License.
  */
 
+import {
+  addAMSGlyphsUnicode,
+  addGlyphsUnicodeSequences,
+  getDingbatsGlyphsUnicode,
+  getGlyphsUnicode,
+} from "./glyphlist.js";
 import { getLookupTableFactory } from "./core_utils.js";
 
-// Some characters, e.g. copyrightserif, are mapped to the private use area
-// and might not be displayed using standard fonts. Mapping/hacking well-known
-// chars to the similar equivalents in the normal characters range.
-const getSpecialPUASymbols = getLookupTableFactory(function (t) {
-  t[63721] = 0x00a9; // copyrightsans (0xF8E9) => copyright
-  t[63193] = 0x00a9; // copyrightserif (0xF6D9) => copyright
-  t[63720] = 0x00ae; // registersans (0xF8E8) => registered
-  t[63194] = 0x00ae; // registerserif (0xF6DA) => registered
-  t[63722] = 0x2122; // trademarksans (0xF8EA) => trademark
-  t[63195] = 0x2122; // trademarkserif (0xF6DB) => trademark
-  t[63717] = 0x203e; // radicalex (0xF8E5) => overline
-  t[63718] = 0x23d0; // arrowvertex (0xF8E6)
-  t[63719] = 0x23af; // arrowhorizex (0xF8E7)
-  t[63732] = 0x23aa; // braceex (0xF8F4)
-  t[63733] = 0x23ae; // integralex (0xF8F5)
-  t[63729] = 0x23a7; // bracelefttp (0xF8F1)
-  t[63730] = 0x23a8; // braceleftmid (0xF8F2)
-  t[63731] = 0x23a9; // braceleftbt (0xF8F3)
-  t[63740] = 0x23ab; // bracerighttp (0xF8FC)
-  t[63741] = 0x23ac; // bracerightmid (0xF8FD)
-  t[63742] = 0x23ad; // bracerightbt (0xF8FE)
-  t[63726] = 0x23a1; // bracketlefttp (0xF8EE)
-  t[63727] = 0x23a2; // bracketleftex (0xF8EF)
-  t[63728] = 0x23a3; // bracketleftbt (0xF8F0)
-  t[63737] = 0x23a4; // bracketrighttp (0xF8F9)
-  t[63738] = 0x23a5; // bracketrightex (0xF8FA)
-  t[63739] = 0x23a6; // bracketrightbt (0xF8FB)
-  t[63723] = 0x239b; // parenlefttp (0xF8EB)
-  t[63724] = 0x239c; // parenleftex (0xF8EC)
-  t[63725] = 0x239d; // parenleftbt (0xF8ED)
-  t[63734] = 0x239e; // parenrighttp (0xF8F6)
-  t[63735] = 0x239f; // parenrightex (0xF8F7)
-  t[63736] = 0x23a0; // parenrightbt (0xF8F8)
+// Standard Unicode equivalents for glyphs that the Adobe Glyph List assigns
+// to the Private Use Area.
+const StandardGlyphsUnicode = {
+  dotlessj: 0x0237,
+  copyrightsans: 0x00a9,
+  copyrightserif: 0x00a9,
+  registersans: 0x00ae,
+  registerserif: 0x00ae,
+  trademarksans: 0x2122,
+  trademarkserif: 0x2122,
+  radicalex: 0x203e,
+  arrowvertex: 0x23d0,
+  arrowhorizex: 0x23af,
+  braceex: 0x23aa,
+  integralex: 0x23ae,
+  bracelefttp: 0x23a7,
+  braceleftmid: 0x23a8,
+  braceleftbt: 0x23a9,
+  bracerighttp: 0x23ab,
+  bracerightmid: 0x23ac,
+  bracerightbt: 0x23ad,
+  bracketlefttp: 0x23a1,
+  bracketleftex: 0x23a2,
+  bracketleftbt: 0x23a3,
+  bracketrighttp: 0x23a4,
+  bracketrightex: 0x23a5,
+  bracketrightbt: 0x23a6,
+  parenlefttp: 0x239b,
+  parenleftex: 0x239c,
+  parenleftbt: 0x239d,
+  parenrighttp: 0x239e,
+  parenrightex: 0x239f,
+  parenrightbt: 0x23a0,
+  // The small capitals, old style figures, superior and inferior characters
+  // and capital accents of the expert fonts, from pdfTeX's glyphtounicode.tex.
+  AEsmall: 0x00e6,
+  Aacutesmall: 0x00e1,
+  Acircumflexsmall: 0x00e2,
+  Acute: 0x00b4,
+  Acutesmall: 0x00b4,
+  Adieresissmall: 0x00e4,
+  Agravesmall: 0x00e0,
+  Aringsmall: 0x00e5,
+  Asmall: 0x0061,
+  Atildesmall: 0x00e3,
+  Brevesmall: 0x02d8,
+  Bsmall: 0x0062,
+  Caron: 0x02c7,
+  Caronsmall: 0x02c7,
+  Ccedillasmall: 0x00e7,
+  Cedillasmall: 0x00b8,
+  Circumflexsmall: 0x02c6,
+  Csmall: 0x0063,
+  Dieresis: 0x00a8,
+  Dieresissmall: 0x00a8,
+  Dotaccentsmall: 0x02d9,
+  Dsmall: 0x0064,
+  Eacutesmall: 0x00e9,
+  Ecircumflexsmall: 0x00ea,
+  Edieresissmall: 0x00eb,
+  Egravesmall: 0x00e8,
+  Esmall: 0x0065,
+  Ethsmall: 0x00f0,
+  Fsmall: 0x0066,
+  Grave: 0x0060,
+  Gravesmall: 0x0060,
+  Gsmall: 0x0067,
+  Hsmall: 0x0068,
+  Hungarumlaut: 0x02dd,
+  Hungarumlautsmall: 0x02dd,
+  Iacutesmall: 0x00ed,
+  Icircumflexsmall: 0x00ee,
+  Idieresissmall: 0x00ef,
+  Igravesmall: 0x00ec,
+  Ismall: 0x0069,
+  Jsmall: 0x006a,
+  Ksmall: 0x006b,
+  Lslashsmall: 0x0142,
+  Lsmall: 0x006c,
+  Macron: 0x00af,
+  Macronsmall: 0x00af,
+  Msmall: 0x006d,
+  Nsmall: 0x006e,
+  Ntildesmall: 0x00f1,
+  OEsmall: 0x0153,
+  Oacutesmall: 0x00f3,
+  Ocircumflexsmall: 0x00f4,
+  Odieresissmall: 0x00f6,
+  Ogoneksmall: 0x02db,
+  Ogravesmall: 0x00f2,
+  Oslashsmall: 0x00f8,
+  Osmall: 0x006f,
+  Otildesmall: 0x00f5,
+  Psmall: 0x0070,
+  Qsmall: 0x0071,
+  Ringsmall: 0x02da,
+  Rsmall: 0x0072,
+  Scaronsmall: 0x0161,
+  Ssmall: 0x0073,
+  Thornsmall: 0x00fe,
+  Tildesmall: 0x02dc,
+  Tsmall: 0x0074,
+  Uacutesmall: 0x00fa,
+  Ucircumflexsmall: 0x00fb,
+  Udieresissmall: 0x00fc,
+  Ugravesmall: 0x00f9,
+  Usmall: 0x0075,
+  Vsmall: 0x0076,
+  Wsmall: 0x0077,
+  Xsmall: 0x0078,
+  Yacutesmall: 0x00fd,
+  Ydieresissmall: 0x00ff,
+  Ysmall: 0x0079,
+  Zcaronsmall: 0x017e,
+  Zsmall: 0x007a,
+  ampersandsmall: 0x0026,
+  asuperior: 0x0061,
+  bsuperior: 0x0062,
+  centinferior: 0x00a2,
+  centoldstyle: 0x00a2,
+  centsuperior: 0x00a2,
+  commainferior: 0x002c,
+  commasuperior: 0x002c,
+  cyrBreve: 0x02d8,
+  cyrbreve: 0x02d8,
+  dollarinferior: 0x0024,
+  dollaroldstyle: 0x0024,
+  dollarsuperior: 0x0024,
+  dsuperior: 0x0064,
+  eightoldstyle: 0x0038,
+  esuperior: 0x0065,
+  exclamdownsmall: 0x00a1,
+  exclamsmall: 0x0021,
+  fiveoldstyle: 0x0035,
+  fouroldstyle: 0x0034,
+  hypheninferior: 0x002d,
+  hyphensuperior: 0x002d,
+  isuperior: 0x0069,
+  lsuperior: 0x006c,
+  msuperior: 0x006d,
+  nineoldstyle: 0x0039,
+  onefitted: 0x0031,
+  oneoldstyle: 0x0031,
+  osuperior: 0x006f,
+  periodinferior: 0x002e,
+  periodsuperior: 0x002e,
+  questiondownsmall: 0x00bf,
+  questionsmall: 0x003f,
+  rsuperior: 0x0072,
+  rupiah: 0x20a8,
+  sevenoldstyle: 0x0037,
+  sixoldstyle: 0x0036,
+  ssuperior: 0x0073,
+  threeoldstyle: 0x0033,
+  tsuperior: 0x0074,
+  twooldstyle: 0x0032,
+  zerooldstyle: 0x0030,
+};
+
+// Standard glyph names used for other characters in some TeX fonts, from the
+// font-specific entries of pdfTeX's glyphtounicode.tex, but without swapping
+// phi and phi1 in the math italic fonts, and from amssymb.sty for MSBM. The
+// fonts are matched by their PostScript names, without the subset prefix.
+const FontSpecificGlyphsUnicode = [
+  [
+    // The math symbol fonts draw the diamond and heart suits outlined.
+    /^(?:CMB?SY\d+|LMMathSymbols\d+-(?:Regular|Bold)|[pt]xb?sy)$/i,
+    { diamond: 0x2662, heart: 0x2661 },
+  ],
+  [/^(?:MSAM\d+|[pt]xb?sya)$/i, { diamond: 0x2662 }], // \lozenge.
+  [
+    /^MSBM\d+$/i,
+    {
+      kappa: 0x03f0, // \varkappa.
+      gimel: 0x2137, // \gimel, instead of the Hebrew letter.
+    },
+  ],
+  // The ZapfDingbats glyph names (e.g. a1).
+  [/Dingbats/i, getDingbatsGlyphsUnicode],
+];
+
+let glyphsUnicodeForText;
+const fontSpecificGlyphsUnicodeForText = new Map();
+
+/**
+ * The glyph name to Unicode map to use when building a ToUnicode map, i.e. for
+ * the extracted text. It maps Private Use Area glyphs to standard code points
+ * and includes strings for glyphs that require several code points.
+ * Use `getGlyphsUnicode` for font cmap lookups, which use Adobe Glyph List
+ * values.
+ * @param {string} [fontName] - The font name, including any subset prefix.
+ */
+function getGlyphsUnicodeForText(fontName) {
+  if (!glyphsUnicodeForText) {
+    glyphsUnicodeForText = Object.create(getGlyphsUnicode());
+    addAMSGlyphsUnicode(glyphsUnicodeForText);
+    addGlyphsUnicodeSequences(glyphsUnicodeForText);
+    Object.assign(glyphsUnicodeForText, StandardGlyphsUnicode);
+  }
+  if (fontName) {
+    const name = fontName.replace(/^[A-Z]{6}\+/, "");
+    for (const [pattern, glyphsUnicode] of FontSpecificGlyphsUnicode) {
+      if (pattern.test(name)) {
+        return fontSpecificGlyphsUnicodeForText.getOrInsertComputed(
+          glyphsUnicode,
+          () =>
+            Object.assign(
+              Object.create(glyphsUnicodeForText),
+              typeof glyphsUnicode === "function"
+                ? glyphsUnicode()
+                : glyphsUnicode
+            )
+        );
+      }
+    }
+  }
+  return glyphsUnicodeForText;
+}
+
+/**
+ * @param {number|string} unicode - A value of `getGlyphsUnicodeForText`.
+ * @returns {string}
+ */
+function glyphUnicodeToString(unicode) {
+  return typeof unicode === "string" ? unicode : String.fromCodePoint(unicode);
+}
+
+const getSpecialPUASymbols = getLookupTableFactory(t => {
+  const glyphsUnicode = getGlyphsUnicode();
+  for (const [name, unicode] of Object.entries(StandardGlyphsUnicode)) {
+    t[glyphsUnicode[name]] = unicode;
+  }
 });
 
 function mapSpecialUnicodeValues(code) {
@@ -55,7 +260,7 @@ function mapSpecialUnicodeValues(code) {
     // Specials unicode block.
     return 0;
   } else if (code >= 0xf600 && code <= 0xf8ff) {
-    return getSpecialPUASymbols()[code] || code;
+    return getSpecialPUASymbols()[code] ?? code;
   } else if (code === /* softhyphen = */ 0x00ad) {
     return 0x002d; // hyphen
   }
@@ -277,7 +482,9 @@ function clearUnicodeCaches() {
 export {
   clearUnicodeCaches,
   getCharUnicodeCategory,
+  getGlyphsUnicodeForText,
   getUnicodeForGlyph,
   getUnicodeRangeFor,
+  glyphUnicodeToString,
   mapSpecialUnicodeValues,
 };

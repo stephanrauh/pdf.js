@@ -2545,11 +2545,11 @@ appConfig: null,
       !info.IsAcroFormPresent &&
       !pdfDocument.isPureXfa
     ) {
-      if (pdfDocument.loadingParams.enableXfa) {
-        NgxConsole.warn("Warning: XFA Foreground documents are not supported");
-      } else {
-        NgxConsole.warn("Warning: XFA support is not enabled");
-      }
+      NgxConsole.warn(
+        pdfDocument.loadingParams.enableXfa
+          ? "Warning: XFA Foreground documents are not supported"
+          : "Warning: XFA support is not enabled"
+      );
     } else if (
       (info.IsAcroFormPresent || info.IsXFAPresent) &&
       !this.pdfViewer.renderForms

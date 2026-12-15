@@ -61,7 +61,11 @@ import {
   parseAppearanceStream,
   parseDefaultAppearance,
 } from "./default_appearance.js";
-import { DateFormats, TimeFormats } from "../shared/scripting_utils.js";
+import {
+  DateFormats,
+  getOptionIndices,
+  TimeFormats,
+} from "../shared/scripting_utils.js";
 import { Dict, isName, isRefsEqual, Name, Ref, RefSet } from "./primitives.js";
 import {
   stringToAsciiOrUTF16BE,
@@ -2344,6 +2348,14 @@ class WidgetAnnotation extends Annotation {
 
   amendSavedDict(annotationStorage, dict) {}
 
+  _isFieldValue(value, annotationStorage) {
+    return (
+      Array.isArray(value) &&
+      Array.isArray(this.data.fieldValue) &&
+      isArrayEqual(value, this.data.fieldValue)
+    );
+  }
+
   setValue(dict, value, xref, changes) {
     const { dict: parentDict, ref: parentRef } = getParentToUpdate(
       dict,
@@ -2382,9 +2394,7 @@ class WidgetAnnotation extends Annotation {
     if (
       rotation === undefined &&
       !this._hasValueFromXFA &&
-      Array.isArray(value) &&
-      Array.isArray(this.data.fieldValue) &&
-      isArrayEqual(value, this.data.fieldValue) &&
+      this._isFieldValue(value, annotationStorage) &&
       flags === undefined
     ) {
       return;
@@ -2576,10 +2586,11 @@ class WidgetAnnotation extends Annotation {
 
     if (this.data.combo) {
       // The value can be one of the exportValue or any other values.
-      const option = this.data.options.find(
-        ({ exportValue }) => value === exportValue
-      );
-      value = option?.displayValue || value;
+      const [index] = this._getSelectedIndices(annotationStorage);
+      const option = this.data.options[index];
+      if (option?.exportValue === value) {
+        value = option.displayValue || value;
+      }
     }
 
     if (value === "") {
@@ -4098,8 +4109,9 @@ class ChoiceWidgetAnnotation extends WidgetAnnotation {
 
     const { dict, xref } = params;
 
-    this.indices = dict.getArray("I");
-    this.hasIndices = Array.isArray(this.indices) && this.indices.length > 0;
+    // Like /V, /I is in the field dictionary (where it's saved).
+    const indices = getInheritableProperty({ dict, key: "I", getArray: true });
+    this.hasIndices = Array.isArray(indices) && indices.length > 0;
 
     // Determine the options. The options array may consist of strings or
     // arrays. If the array consists of arrays, then the first element of
@@ -4144,13 +4156,13 @@ class ChoiceWidgetAnnotation extends WidgetAnnotation {
       // multiselectable Choice and the "V" entry should have the
       // precedence, but Acrobat itself is using it whatever the
       // the "V" entry is (see bug 1770750).
-      this.data.fieldValue = [];
       const ii = this.data.options.length;
-      for (const i of this.indices) {
-        if (Number.isInteger(i) && i >= 0 && i < ii) {
-          this.data.fieldValue.push(this.data.options[i].exportValue);
-        }
-      }
+      this.data.selectedIndices = indices.filter(
+        i => Number.isInteger(i) && i >= 0 && i < ii
+      );
+      this.data.fieldValue = this.data.selectedIndices.map(
+        i => this.data.options[i].exportValue
+      );
     }
 
     // It's a workaround for the issue #19083.
@@ -4165,10 +4177,39 @@ class ChoiceWidgetAnnotation extends WidgetAnnotation {
       }));
     }
 
+    // Export values may be duplicated, hence the indices (issue 22720).
+    this.data.selectedIndices ??= this.#getIndices(this.data.fieldValue);
+
     // Process field flags for the display layer.
     this.data.combo = this.hasFieldFlag(AnnotationFieldFlag.COMBO);
     this.data.multiSelect = this.hasFieldFlag(AnnotationFieldFlag.MULTISELECT);
     this._hasText = true;
+  }
+
+  #getIndices(values, preferred = []) {
+    return getOptionIndices(
+      this.data.options.map(({ exportValue }) => exportValue),
+      values,
+      preferred
+    );
+  }
+
+  _getSelectedIndices(annotationStorage) {
+    // The stored indices are only kept when they match the stored value.
+    const { indices, value } = annotationStorage?.get(this.data.id) ?? {};
+    return value === undefined
+      ? this.data.selectedIndices
+      : this.#getIndices(value, indices);
+  }
+
+  _isFieldValue(value, annotationStorage) {
+    return (
+      super._isFieldValue(value) &&
+      isArrayEqual(
+        this._getSelectedIndices(annotationStorage),
+        this.data.selectedIndices
+      )
+    );
   }
 
   getFieldObject() {
@@ -4183,6 +4224,9 @@ class ChoiceWidgetAnnotation extends WidgetAnnotation {
       name: this.data.fieldName,
       rect: this.data.rect,
       numItems: this.data.fieldValue.length,
+      currentValueIndices: this.data.multiSelect
+        ? this.data.selectedIndices
+        : (this.data.selectedIndices[0] ?? -1),
       multipleSelection: this.data.multiSelect,
       hidden: this.data.hidden,
       actions: this.data.actions,
@@ -4196,22 +4240,13 @@ class ChoiceWidgetAnnotation extends WidgetAnnotation {
   }
 
   amendSavedDict(annotationStorage, dict) {
-    if (!this.hasIndices) {
-      return;
+    const indices = this._getSelectedIndices(annotationStorage);
+    const { value = this.data.fieldValue } =
+      annotationStorage?.get(this.data.id) ?? {};
+    // Without /I, the selection is the first options matching the value.
+    if (this.hasIndices || !isArrayEqual(indices, this.#getIndices(value))) {
+      dict.set("I", indices);
     }
-    let values = annotationStorage?.get(this.data.id)?.value;
-    if (!Array.isArray(values)) {
-      values = [values];
-    }
-    const indices = [];
-    const { options } = this.data;
-    for (let i = 0, j = 0, ii = options.length; i < ii; i++) {
-      if (options[i].exportValue === values[j]) {
-        indices.push(i);
-        j += 1;
-      }
-    }
-    dict.set("I", indices);
   }
 
   async _getAppearance(evaluator, task, intent, annotationStorage) {
@@ -4235,12 +4270,6 @@ class ChoiceWidgetAnnotation extends WidgetAnnotation {
       return null;
     }
 
-    if (exportedValue === undefined) {
-      exportedValue = this.data.fieldValue;
-    } else if (!Array.isArray(exportedValue)) {
-      exportedValue = [exportedValue];
-    }
-
     const defaultPadding = 1;
     const defaultHPadding = 2;
     let { width: totalWidth, height: totalHeight } = this;
@@ -4250,13 +4279,7 @@ class ChoiceWidgetAnnotation extends WidgetAnnotation {
     }
 
     const lineCount = this.data.options.length;
-    const valueIndices = [];
-    for (let i = 0; i < lineCount; i++) {
-      const { exportValue } = this.data.options[i];
-      if (exportedValue.includes(exportValue)) {
-        valueIndices.push(i);
-      }
-    }
+    const valueIndices = this._getSelectedIndices(annotationStorage);
 
     this._ensureDefaultAppearance();
 
@@ -4904,12 +4927,8 @@ class SquareAnnotation extends MarkupAnnotation {
           const y = points[5] + this.borderStyle.width / 2;
           const width = points[6] - points[4] - this.borderStyle.width;
           const height = points[3] - points[7] - this.borderStyle.width;
-          buffer.push(`${x} ${y} ${width} ${height} re`);
-          if (fillColor) {
-            buffer.push("B");
-          } else {
-            buffer.push("S");
-          }
+          buffer.push(`${x} ${y} ${width} ${height} re`, fillColor ? "B" : "S");
+
           return [points[0], points[7], points[2], points[3]];
         },
       });
@@ -4965,13 +4984,9 @@ class CircleAnnotation extends MarkupAnnotation {
             `${x1} ${yMid - yOffset} ${xMid + xOffset} ${y0} ${xMid} ${y0} c`,
             `${xMid - xOffset} ${y0} ${x0} ${yMid - yOffset} ${x0} ${yMid} c`,
             `${x0} ${yMid + yOffset} ${xMid - xOffset} ${y1} ${xMid} ${y1} c`,
-            "h"
+            "h",
+            fillColor ? "B" : "S"
           );
-          if (fillColor) {
-            buffer.push("B");
-          } else {
-            buffer.push("S");
-          }
           return [points[0], points[7], points[2], points[3]];
         },
       });

@@ -56,6 +56,11 @@ import {
   ZapfDingbatsEncoding,
 } from "./encodings.js";
 import {
+  getGlyphsUnicodeForText,
+  getUnicodeForGlyph,
+  glyphUnicodeToString,
+} from "./unicode.js";
+import {
   getMarkedContentProps,
   parseMarkedContentProps,
 } from "./evaluator_utils.js";
@@ -88,9 +93,7 @@ import { ColorSpace } from "./colorspace.js";
 import { ColorSpaceUtils } from "./colorspace_utils.js";
 import { compilePatternInfo } from "./obj_bin_transform_core.js";
 import { getFontSubstitution } from "./font_substitutions.js";
-import { getGlyphsUnicode } from "./glyphlist.js";
 import { getMetrics } from "./metrics.js";
-import { getUnicodeForGlyph } from "./unicode.js";
 import { Hellbox } from "./hellbox.js";
 import { MurmurHash3_64 } from "../shared/murmurhash3.js";
 import { PDFImage } from "./image.js";
@@ -123,6 +126,10 @@ const PatternType = {
 
 // The page-space rise offset of the text drawn without Ts.
 const NO_TEXT_RISE = Object.freeze([0, 0]);
+
+// Skip U+FE70–U+FE7F in Forms-B because some of those forms normalize
+// to a space or tatweel followed by a combining mark under NFKC.
+const ARABIC_PRESENTATION_FORMS_REGEXP = /[\ufb50-\ufdff\ufe80-\ufefc]/u;
 
 const deferred = Promise.resolve();
 
@@ -2417,7 +2424,7 @@ class PartialEvaluator {
     resources ||= Dict.empty;
     stateManager ||= new StateManager(new TextState());
 
-    // Track whether each open sequence emitted a begin marker.
+    // Keep the emitted begin marker (if any) for each open sequence.
     const markedContentStack = [];
     let textMarkedContentLevel = null;
     // The level of the outermost ReversedChars sequence, if any.
@@ -2535,6 +2542,7 @@ class PartialEvaluator {
     function resetTextMatrix() {
       textState.setTextMatrix(textState.textLineMatrix);
       textRuns.resetTracking();
+      actualText?.drawnRuns?.resetTracking();
     }
 
     function moveText(x, y) {
@@ -2597,6 +2605,7 @@ class PartialEvaluator {
         : textState.wordSpacing;
       const charSpacingUnits = ((1000 * charSpacing) / fontSize) * axisSign;
       const replacement = actualText?.text;
+      const drawnRuns = actualText ? actualText.drawnRuns : textRuns;
       const keepGlyphWhitespace = keepWhiteSpace || !!actualText;
       let rise = null;
       for (let i = 0, ii = glyphs.length; i < ii; i++) {
@@ -2615,6 +2624,9 @@ class PartialEvaluator {
           textLayerFonts?.addGlyph(font, " ", extent);
           textRuns.addSpace();
         } else if (actualText ? replacement : !isInvisibleFormatMark) {
+          let unicode =
+            drawnRuns &&
+            (enableNormalization ? glyph.normalizedUnicode : glyph.unicode);
           // Both collectors copy what they keep from the shared transform.
           const transform = getCurrentTextTransform(glyphTransform);
           const x = transform[4],
@@ -2623,11 +2635,8 @@ class PartialEvaluator {
             x + ((vertical ? -transform[2] : transform[0]) * advance) / 1000;
           const endY =
             y + ((vertical ? -transform[3] : transform[1]) * advance) / 1000;
-          const unicode =
-            replacement ??
-            (enableNormalization ? glyph.normalizedUnicode : glyph.unicode);
           if (
-            unicode &&
+            (replacement ?? unicode) &&
             Math.max(x, endX) >= viewBox[0] &&
             Math.min(x, endX) <= viewBox[2] &&
             Math.max(y, endY) >= viewBox[1] &&
@@ -2650,19 +2659,32 @@ class PartialEvaluator {
                 vertical,
                 isWhitespace
               );
-            } else {
-              textRuns.addGlyph(
-                loadedName,
-                transform,
-                rise,
-                unicode,
-                glyph.isUnicodeVisual,
-                extent,
-                charSpacingUnits,
-                spaceWidth,
-                vertical
-              );
-              textLayerFonts?.addGlyph(font, unicode, extent);
+            }
+            if (unicode) {
+              const space = actualText && isWhitespace;
+              if (space) {
+                drawnRuns.addSpace();
+              } else {
+                // Match the base letters used in the replacement.
+                if (
+                  actualText &&
+                  ARABIC_PRESENTATION_FORMS_REGEXP.test(glyph.unicode)
+                ) {
+                  unicode = glyph.unicode.normalize("NFKC");
+                }
+                drawnRuns.addGlyph(
+                  loadedName,
+                  transform,
+                  rise,
+                  unicode,
+                  glyph.isUnicodeVisual,
+                  extent,
+                  charSpacingUnits,
+                  spaceWidth,
+                  vertical
+                );
+              }
+              textLayerFonts?.addGlyph(font, space ? " " : unicode, extent);
             }
           }
         }
@@ -2680,9 +2702,13 @@ class PartialEvaluator {
           reversedCharsLevel = 0;
           textRuns.rtlOverride = false;
         }
-        if (markedContentStack.pop()) {
+        const marker = markedContentStack.pop();
+        if (marker) {
           textRuns.flush();
           textContent.items.push({ type: "endMarkedContent" });
+          if (marker.tag === "Artifact") {
+            textRuns.artifactDepth--;
+          }
         }
       }
     }
@@ -3036,9 +3062,10 @@ class PartialEvaluator {
                 : null;
             const tag = args[0] instanceof Name ? args[0].name : null;
             const hasMcid = Number.isInteger(mcid);
+            const isArtifact = tag === "Artifact";
             // The text layer uses markers for structure content and artifacts.
             const emitMarkedContent =
-              enableMarkedContent && (hasMcid || tag === "Artifact");
+              enableMarkedContent && (hasMcid || isArtifact);
             const level = markedContentStack.length + 1;
             if (!actualText) {
               const entry = structActualTexts?.get(mcid);
@@ -3050,27 +3077,27 @@ class PartialEvaluator {
               );
             }
             // A replacement without a marked-content item can share a run.
+            let marker = null;
             if (emitMarkedContent) {
               textRuns.flush();
+              if (isArtifact) {
+                textRuns.artifactDepth++;
+              }
+              marker = hasProps
+                ? {
+                    type: "beginMarkedContentProps",
+                    id: hasMcid
+                      ? `${self.idFactory.getPageObjId()}${markedContentScope}_mc${mcid}`
+                      : null,
+                    tag,
+                  }
+                : { type: "beginMarkedContent", tag };
+              textContent.items.push(marker);
             }
+            markedContentStack.push(marker);
             if (tag === "ReversedChars" && !reversedCharsLevel) {
               reversedCharsLevel = level;
               textRuns.rtlOverride = true;
-            }
-            markedContentStack.push(emitMarkedContent);
-            if (!emitMarkedContent) {
-              break;
-            }
-            if (hasProps) {
-              textContent.items.push({
-                type: "beginMarkedContentProps",
-                id: hasMcid
-                  ? `${self.idFactory.getPageObjId()}${markedContentScope}_mc${mcid}`
-                  : null,
-                tag,
-              });
-            } else {
-              textContent.items.push({ type: "beginMarkedContent", tag });
             }
             break;
           }
@@ -3322,20 +3349,21 @@ class PartialEvaluator {
       }
       encoding[charCode] = glyphName;
     }
-    const glyphsUnicodeMap = getGlyphsUnicode();
-    for (const charcode in encoding) {
+    const glyphsUnicodeMap = getGlyphsUnicodeForText(properties.name);
+    for (const key in encoding) {
       // a) Map the character code to a character name.
-      let glyphName = encoding[charcode];
+      const charCode = +key;
+      const glyphName = encoding[charCode];
       if (glyphName === "") {
         continue;
       }
       // b) Look up the character name in the Adobe Glyph List (see the
       //    Bibliography) to obtain the corresponding Unicode value.
       const glyphBaseName = glyphName.split(".", 1)[0];
-      let unicode =
+      const unicode =
         glyphsUnicodeMap[glyphName] ?? glyphsUnicodeMap[glyphBaseName];
       if (unicode !== undefined) {
-        toUnicode.set(+charcode, String.fromCharCode(unicode));
+        toUnicode.set(charCode, glyphUnicodeToString(unicode));
         continue;
       }
       // (undocumented) c) Few heuristics to recognize unknown glyphs
@@ -3382,10 +3410,7 @@ class PartialEvaluator {
             }
             break;
           case "u": // 'uniXXXX'/'uXXXX{XX}' glyphs
-            unicode = getUnicodeForGlyph(name, glyphsUnicodeMap);
-            if (unicode !== -1) {
-              code = unicode;
-            }
+            code = getUnicodeForGlyph(name, glyphsUnicodeMap);
             break;
           default:
             // Support (some) non-standard ligatures.
@@ -3393,7 +3418,7 @@ class PartialEvaluator {
               case "f_h":
               case "f_t":
               case "T_h":
-                toUnicode.set(+charcode, name.replaceAll("_", ""));
+                toUnicode.set(charCode, name.replaceAll("_", ""));
                 code = Infinity; // Break the loop, using an invalid code.
             }
             break;
@@ -3406,19 +3431,19 @@ class PartialEvaluator {
 
       if (code > 0 && code <= 0x10ffff && Number.isInteger(code)) {
         // If `baseEncodingName` is one the predefined encodings, and `code`
-        // equals `charcode`, using the glyph defined in the baseEncoding
+        // equals `charCode`, using the glyph defined in the baseEncoding
         // seems to yield a better `toUnicode` mapping (fixes issue 5070).
-        if (baseEncodingName && code === +charcode) {
-          const baseEncoding = getEncoding(baseEncodingName);
-          if (baseEncoding && (glyphName = baseEncoding[charcode])) {
+        if (baseEncodingName && code === charCode) {
+          const baseGlyphName = getEncoding(baseEncodingName)?.[charCode];
+          if (baseGlyphName) {
             toUnicode.set(
-              +charcode,
-              String.fromCharCode(glyphsUnicodeMap[glyphName])
+              charCode,
+              glyphUnicodeToString(glyphsUnicodeMap[baseGlyphName] ?? 0)
             );
             continue;
           }
         }
-        toUnicode.set(+charcode, String.fromCodePoint(code));
+        toUnicode.set(charCode, String.fromCodePoint(code));
       }
     }
     return toUnicode;

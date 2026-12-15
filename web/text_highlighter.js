@@ -50,7 +50,7 @@ class TextHighlighter {
   }
 
   /**
-   * Store two arrays that will map DOM nodes to text they should contain.
+   * Map DOM nodes to the strings used to calculate search offsets.
    * The arrays should be of equal length and the array element at each index
    * should correspond to the other. e.g.
    * `items[0] = "<span>Item 0</span>" and texts[0] = "Item 0";
@@ -181,48 +181,43 @@ class TextHighlighter {
     if (matches.length === 0) {
       return;
     }
-    const { pageIdx } = this;
-    const { textContentItemsStr, textDivs } = this;
+    // #2488 modified by ngx-extended-pdf-viewer
+    // Every match knows whether it's selected and whether it's highlighted:
+    // the custom and the regular find controller's matches are merged.
+    const { pageIdx, textDivs } = this;
+    // #2488 end of modification by ngx-extended-pdf-viewer
+    let div, text;
+    function beginText({ divIdx, offset }, className) {
+      div = textDivs[divIdx];
+      // The DOM text also includes any trailing line breaks.
+      text = div.textContent;
+      if (div.nodeType === Node.TEXT_NODE) {
+        // XFA text can be a bare text node.
+        const span = div.ownerDocument.createElement("span");
+        div.replaceWith(span);
+        div = textDivs[divIdx] = span;
+      } else {
+        div.textContent = "";
+      }
+      appendText(0, offset, className);
+    }
+
+    function appendText(fromOffset, toOffset, className) {
+      const content = text.substring(fromOffset, toOffset);
+      if (className) {
+        const span = div.ownerDocument.createElement("span");
+        span.className = `${className} appended`;
+        span.textContent = content;
+        div.append(span);
+        return span;
+      }
+      if (content) {
+        div.append(content);
+      }
+      return null;
+    }
 
     let prevEnd = null;
-    const infinity = {
-      divIdx: -1,
-      offset: undefined,
-    };
-
-    function beginText(begin, className) {
-      const divIdx = begin.divIdx;
-      textDivs[divIdx].textContent = "";
-      return appendTextToDiv(divIdx, 0, begin.offset, className);
-    }
-
-    function appendTextToDiv(divIdx, fromOffset, toOffset, className) {
-      let div = textDivs[divIdx];
-      if (div.nodeType === Node.TEXT_NODE) {
-        const span = document.createElement("span");
-        div.before(span);
-        span.append(div);
-        textDivs[divIdx] = span;
-        div = span;
-      }
-      const content = textContentItemsStr[divIdx].substring(
-        fromOffset,
-        toOffset
-      );
-      const node = document.createTextNode(content);
-      if (className) {
-        const span = document.createElement("span");
-        span.className = `${className} appended`;
-        span.append(node);
-        div.append(span);
-
-        return className.includes("selected") ? span : null;
-      }
-
-      div.append(node);
-      return 0;
-    }
-
     let lastDivIdx = -1;
     let lastOffset = -1;
     for (let i = 0; i < matches.length; i++) { // #2488 modified by ngx-extended-pdf-viewer
@@ -248,30 +243,25 @@ class TextHighlighter {
       let selectedSpan = null;
       // #2488 end of modification by ngx-extended-pdf-viewer
 
-      // Match inside new div.
-      if (!prevEnd || begin.divIdx !== prevEnd.divIdx) {
-        // If there was a previous div, then add the text at the end.
-        if (prevEnd !== null) {
-          appendTextToDiv(prevEnd.divIdx, prevEnd.offset, infinity.offset);
-        }
-        // Clear the divs and set the content until the starting point.
-        beginText(begin);
+      if (prevEnd?.divIdx === begin.divIdx) {
+        appendText(prevEnd.offset, begin.offset);
       } else {
-        appendTextToDiv(prevEnd.divIdx, prevEnd.offset, begin.offset);
+        if (prevEnd) {
+          appendText(prevEnd.offset);
+        }
+        beginText(begin);
       }
 
       if (begin.divIdx === end.divIdx) {
-        selectedSpan = appendTextToDiv(
-          begin.divIdx,
+        selectedSpan = appendText(
           begin.offset,
           end.offset,
           match.cssClass + highlightSuffix // #2482 modified by ngx-extended-pdf-viewer
         );
       } else {
-        selectedSpan = appendTextToDiv(
-          begin.divIdx,
+        selectedSpan = appendText(
           begin.offset,
-          infinity.offset,
+          text.length,
           match.cssClass + " begin" + highlightSuffix // #2482 modified by ngx-extended-pdf-viewer
         );
         for (let n0 = begin.divIdx + 1, n1 = end.divIdx; n0 < n1; n0++) {
@@ -300,7 +290,7 @@ class TextHighlighter {
     }
 
     if (prevEnd) {
-      appendTextToDiv(prevEnd.divIdx, prevEnd.offset, infinity.offset);
+      appendText(prevEnd.offset);
     }
   }
 
@@ -308,8 +298,7 @@ class TextHighlighter {
     if (!this.enabled && !reset) {
       return;
     }
-    const { findController, customFindController, matches, pageIdx } = this;
-    const { textContentItemsStr, textDivs } = this;
+    const { findController, customFindController, matches, pageIdx, textDivs } = this; // #2488 modified by ngx-extended-pdf-viewer
     let clearedUntilDivIdx = -1;
 
     // Clear all current matches.
@@ -317,8 +306,10 @@ class TextHighlighter {
       const begin = Math.max(clearedUntilDivIdx, match.begin.divIdx);
       for (let n = begin, end = match.end.divIdx; n <= end; n++) {
         const div = textDivs[n];
-        div.textContent = textContentItemsStr[n];
-        div.className = "";
+        if (div.nodeType !== Node.TEXT_NODE) {
+          div.replaceChildren(div.textContent);
+          div.className = "";
+        }
       }
       clearedUntilDivIdx = match.end.divIdx + 1;
     }

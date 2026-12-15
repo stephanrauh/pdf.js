@@ -36,8 +36,10 @@ import {
 } from "./fonts_utils.js";
 import {
   getCharUnicodeCategory,
+  getGlyphsUnicodeForText,
   getUnicodeForGlyph,
   getUnicodeRangeFor,
+  glyphUnicodeToString,
   mapSpecialUnicodeValues,
 } from "./unicode.js";
 import { getDingbatsGlyphsUnicode, getGlyphsUnicode } from "./glyphlist.js";
@@ -78,10 +80,12 @@ import { pruneCompositeGlyphCycles } from "./glyf.js";
 import { Stream } from "./stream.js";
 import { Type1Font } from "./type1_font.js";
 
+const SUPPLEMENTARY_PRIVATE_USE_AREA_B = 0x100000;
+
 // Unicode Private Use Areas:
 const PRIVATE_USE_AREAS = [
   [0xe000, 0xf8ff], // BMP (0)
-  [0x100000, 0x10fffd], // PUP (16)
+  [SUPPLEMENTARY_PRIVATE_USE_AREA_B, 0x10fffd], // PUP (16)
 ];
 
 // PDF Glyph Space Units are one Thousandth of a TextSpace Unit
@@ -175,7 +179,7 @@ function adjustTrueTypeToUnicode(properties, isSymbolicFont, nameRecords) {
   const encoding = WinAnsiEncoding;
 
   const toUnicode = new CharCodeMap(),
-    glyphsUnicodeMap = getGlyphsUnicode();
+    glyphsUnicodeMap = getGlyphsUnicodeForText(properties.name);
   for (const charCode in encoding) {
     const glyphName = encoding[charCode];
     if (glyphName === "") {
@@ -185,7 +189,7 @@ function adjustTrueTypeToUnicode(properties, isSymbolicFont, nameRecords) {
     if (unicode === undefined) {
       continue;
     }
-    toUnicode.set(+charCode, String.fromCharCode(unicode));
+    toUnicode.set(+charCode, glyphUnicodeToString(unicode));
   }
   properties.toUnicode.amend(toUnicode);
 }
@@ -201,7 +205,7 @@ function adjustType1ToUnicode(properties, builtInEncoding) {
     return;
   }
   const toUnicode = new CharCodeMap(),
-    glyphsUnicodeMap = getGlyphsUnicode();
+    glyphsUnicodeMap = getGlyphsUnicodeForText(properties.name);
   for (const charCode in builtInEncoding) {
     if (properties.hasEncoding) {
       if (
@@ -212,9 +216,13 @@ function adjustType1ToUnicode(properties, builtInEncoding) {
       }
     }
     const glyphName = builtInEncoding[charCode];
-    const unicode = getUnicodeForGlyph(glyphName, glyphsUnicodeMap);
+    let unicode = getUnicodeForGlyph(glyphName, glyphsUnicodeMap);
+    if (unicode === -1) {
+      // Ignore the suffix, as for the `Differences` entries (e.g. "a.sc").
+      unicode = getUnicodeForGlyphBaseName(glyphName, glyphsUnicodeMap);
+    }
     if (unicode !== -1) {
-      toUnicode.set(+charCode, String.fromCharCode(unicode));
+      toUnicode.set(+charCode, glyphUnicodeToString(unicode));
     }
   }
   properties.toUnicode.amend(toUnicode);
@@ -231,10 +239,11 @@ function fillToUnicodeFromGlyphNames(
   toUnicode,
   charCodeToGlyphId,
   glyphNames,
-  hasGlyph
+  hasGlyph,
+  fontName
 ) {
   const map = new CharCodeMap(),
-    glyphsUnicodeMap = getGlyphsUnicode();
+    glyphsUnicodeMap = getGlyphsUnicodeForText(fontName);
   for (const [charCode, glyphId] of charCodeToGlyphId) {
     if (toUnicode.has(charCode) || !hasGlyph(glyphId)) {
       continue;
@@ -243,8 +252,8 @@ function fillToUnicodeFromGlyphNames(
       glyphNames[glyphId],
       glyphsUnicodeMap
     );
-    if (unicode > 0) {
-      map.set(charCode, String.fromCodePoint(unicode));
+    if (unicode !== -1 && unicode !== 0) {
+      map.set(charCode, glyphUnicodeToString(unicode));
     }
   }
   toUnicode.amend(map);
@@ -3550,7 +3559,13 @@ class Font {
       this.toUnicode instanceof ToUnicodeMap
     ) {
       charset = font.getCharset();
-      fillToUnicodeFromGlyphNames(this.toUnicode, mapping, charset, hasGlyph);
+      fillToUnicodeFromGlyphNames(
+        this.toUnicode,
+        mapping,
+        charset,
+        hasGlyph,
+        properties.name
+      );
       this.#glyphShapes = getMirroredGlyphShapes(
         mapping,
         this.toUnicode,
@@ -3820,9 +3835,30 @@ class Font {
       vmetric = [w1y, width * 0.5, vy];
     }
 
-    let unicode = this.toUnicode.get(charcode) || charcode;
+    const mappedUnicode = this.toUnicode.get(charcode);
+    let unicode = mappedUnicode || charcode;
     if (typeof unicode === "number") {
       unicode = String.fromCharCode(unicode);
+    } else if (unicode.length > 1) {
+      // Text extraction infers line breaks from the glyph positions.
+      unicode =
+        unicode
+          .split(/[\n\v\f\r\u0085\p{Zl}\p{Zp}]+/u)
+          .filter(Boolean)
+          .join(" ") || unicode;
+    }
+    if (/^\p{Cc}$/u.test(unicode)) {
+      // Keep whitespace from a ToUnicode map (e.g. a tab). Give other
+      // controls distinct code points that can represent drawn glyphs.
+      const isMappedWhitespace =
+        this.#hasIncludedToUnicodeMap &&
+        this.toUnicode instanceof ToUnicodeMap &&
+        /^\s$/.test(mappedUnicode);
+      if (!isMappedWhitespace) {
+        unicode = String.fromCodePoint(
+          SUPPLEMENTARY_PRIVATE_USE_AREA_B + unicode.charCodeAt(0)
+        );
+      }
     }
 
     let isInFont = this.toFontChar.has(charcode);

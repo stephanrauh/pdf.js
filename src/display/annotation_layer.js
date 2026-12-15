@@ -51,12 +51,15 @@ import {
   warn,
 } from "../shared/util.js";
 import {
+  ColorConverters,
+  getOptionIndices,
+} from "../shared/scripting_utils.js";
+import {
   PDFDateString,
   renderRichText,
   setLayerDimensions,
 } from "./dom_utils.js";
 import { AnnotationStorage } from "./annotation_storage.js";
-import { ColorConverters } from "../shared/scripting_utils.js";
 import { DOMSVGFactory } from "./svg_factory.js";
 
 const DEFAULT_FONT_SIZE = 9;
@@ -1486,7 +1489,8 @@ class LinkAnnotationElement extends AnnotationElement {
           case "combobox":
           case "listbox": {
             const value = field.defaultValue || "";
-            storage.setValue(id, { value });
+            // Drop the indices to select the first options matching the value.
+            storage.setValue(id, { value, indices: undefined });
             // #1737 modified by ngx-extended-pdf-viewer
             this._ngxForms.updateAngularFormValue(id, { value });
             // #1737 end of modification by ngx-extended-pdf-viewer
@@ -2528,15 +2532,10 @@ class ChoiceWidgetAnnotationElement extends WidgetAnnotationElement {
     const id = this.data.id;
 
     // #1737, #1887 modified by ngx-extended-pdf-viewer
+    // A value bound by the Angular form wins: storing it lets the selection
+    // below pick it up. Without one, keep what's stored (or the PDF's own).
     const angularData = this._ngxForms.getFormValueFromAngular(this.data.fieldName);
-
-    const formData = storage.getValue(id, {
-      value: this.data.fieldValue,
-    });
-    const storedData = angularData.value
-      ? angularData
-      : formData;
-    if (angularData !== formData) {
+    if (angularData.value) {
       storage.setValue(id, { value: angularData.value });
     }
     // #1737, #1887 end of modification by ngx-extended-pdf-viewer
@@ -2550,8 +2549,6 @@ class ChoiceWidgetAnnotationElement extends WidgetAnnotationElement {
     selectElement.name = this.data.fieldName;
     selectElement.tabIndex = 0;
 
-    let addAnEmptyEntry = this.data.combo && this.data.options.length > 0;
-
     if (!this.data.combo) {
       // List boxes have a size and (optionally) multiple selection.
       selectElement.size = this.data.options.length;
@@ -2560,11 +2557,26 @@ class ChoiceWidgetAnnotationElement extends WidgetAnnotationElement {
       }
     }
 
-    selectElement.addEventListener("resetform", event => {
-      const defaultValue = this.data.defaultFieldValue;
-      for (const option of selectElement.options) {
-        option.selected = option.value === defaultValue;
+    // The options without the hidden placeholder.
+    const getOptions = () =>
+      Array.prototype.filter.call(selectElement.options, o => !o.hidden);
+    const getIndices = () =>
+      getOptions().flatMap((option, i) => (option.selected ? i : []));
+    const selectIndices = indices => {
+      const set = new Set(indices);
+      for (const [i, option] of getOptions().entries()) {
+        option.selected = set.has(i);
       }
+      return indices;
+    };
+    // Keep the selected options among the duplicated export values.
+    const selectValues = (values, preferred = getIndices()) => {
+      const exportValues = getOptions().map(o => o.value);
+      return selectIndices(getOptionIndices(exportValues, values, preferred));
+    };
+
+    selectElement.addEventListener("resetform", () => {
+      selectValues(this.data.defaultFieldValue, /* preferred = */ []);
     });
 
     const fixDisplayValue = (option, value) => {
@@ -2580,15 +2592,16 @@ class ChoiceWidgetAnnotationElement extends WidgetAnnotationElement {
       const optionElement = document.createElement("option");
       fixDisplayValue(optionElement, option.displayValue);
       optionElement.value = option.exportValue;
-      if (storedData.value.includes(option.exportValue)) {
-        optionElement.setAttribute("selected", true);
-        addAnEmptyEntry = false;
-      }
       selectElement.append(optionElement);
     }
+    const stored = storage.getRawValue(id);
+    const selected =
+      stored?.value === undefined
+        ? selectIndices(this.data.selectedIndices)
+        : selectValues(stored.value, stored.indices ?? []);
 
     let removeEmptyEntry = null;
-    if (addAnEmptyEntry) {
+    if (this.data.combo && this.data.options.length > 0 && !selected.length) {
       const noneOptionElement = document.createElement("option");
       noneOptionElement.value = " ";
       noneOptionElement.setAttribute("hidden", true);
@@ -2618,6 +2631,17 @@ class ChoiceWidgetAnnotationElement extends WidgetAnnotationElement {
 
     let selectedValues = getValue(/* isExport */ false);
 
+    const storeSelection = (data = null) => {
+      const entry = {
+        value: getValue(/* isExport */ true),
+        indices: getIndices(),
+        ...data,
+      };
+      storage.setValue(id, entry);
+      selectedValues = getValue(/* isExport */ false);
+      return entry;
+    };
+
     const getItems = event => {
       const options = event.target.options;
       return Array.prototype.map.call(options, option => ({
@@ -2640,15 +2664,8 @@ class ChoiceWidgetAnnotationElement extends WidgetAnnotationElement {
         const actions = {
           value(event) {
             removeEmptyEntry?.();
-            const value = event.detail.value;
-            const values = new Set(Array.isArray(value) ? value : [value]);
-            for (const option of selectElement.options) {
-              option.selected = values.has(option.value);
-            }
-            storage.setValue(id, {
-              value: getValue(/* isExport */ true),
-            });
-            selectedValues = getValue(/* isExport */ false);
+            selectValues(event.detail.value);
+            storeSelection();
             // #1737 modified by ngx-extended-pdf-viewer
             ngxForms.updateAngularFormValue(id, { value: selectedValues });
             // #1737 end of modification by ngx-extended-pdf-viewer
@@ -2670,18 +2687,13 @@ class ChoiceWidgetAnnotationElement extends WidgetAnnotationElement {
                 options[0].selected = true;
               }
             }
-            storage.setValue(id, {
-              value: getValue(/* isExport */ true),
-              items: getItems(event),
-            });
-            selectedValues = getValue(/* isExport */ false);
+            storeSelection({ items: getItems(event) });
           },
           clear(event) {
             while (selectElement.length !== 0) {
               selectElement.remove(0);
             }
-            storage.setValue(id, { value: null, items: [] });
-            selectedValues = getValue(/* isExport */ false);
+            storeSelection({ value: null, items: [] });
             // #1737 modified by ngx-extended-pdf-viewer
             ngxForms.updateAngularFormValue(id, { value: selectedValues });
             // #1737 end of modification by ngx-extended-pdf-viewer
@@ -2698,11 +2710,7 @@ class ChoiceWidgetAnnotationElement extends WidgetAnnotationElement {
             } else {
               selectElement.append(optionElement);
             }
-            storage.setValue(id, {
-              value: getValue(/* isExport */ true),
-              items: getItems(event),
-            });
-            selectedValues = getValue(/* isExport */ false);
+            storeSelection({ items: getItems(event) });
             // #1737 modified by ngx-extended-pdf-viewer
             ngxForms.updateAngularFormValue(id, { value: selectedValues });
             // #1737 end of modification by ngx-extended-pdf-viewer
@@ -2722,24 +2730,14 @@ class ChoiceWidgetAnnotationElement extends WidgetAnnotationElement {
             if (selectElement.options.length > 0) {
               selectElement.options[0].selected = true;
             }
-            storage.setValue(id, {
-              value: getValue(/* isExport */ true),
-              items: getItems(event),
-            });
-            selectedValues = getValue(/* isExport */ false);
+            storeSelection({ items: getItems(event) });
             // #1737 modified by ngx-extended-pdf-viewer
             ngxForms.updateAngularFormValue(id, { value: selectedValues });
             // #1737 end of modification by ngx-extended-pdf-viewer
           },
           indices(event) {
-            const indices = new Set(event.detail.indices);
-            for (const option of event.target.options) {
-              option.selected = indices.has(option.index);
-            }
-            storage.setValue(id, {
-              value: getValue(/* isExport */ true),
-            });
-            selectedValues = getValue(/* isExport */ false);
+            selectIndices(event.detail.indices);
+            storeSelection();
             // #1737 modified by ngx-extended-pdf-viewer
             ngxForms.updateAngularFormValue(id, { value: selectedValues });
             // #1737 end of modification by ngx-extended-pdf-viewer
@@ -2752,11 +2750,10 @@ class ChoiceWidgetAnnotationElement extends WidgetAnnotationElement {
       });
 
       selectElement.addEventListener("input", event => {
-        const exportValue = getValue(/* isExport */ true);
-        const change = getValue(/* isExport */ false);
-        storage.setValue(id, { value: exportValue });
+        const value = selectedValues;
+        const { value: changeEx, indices: changeIndices } = storeSelection();
         // #1737 modified by ngx-extended-pdf-viewer
-        this._ngxForms.updateAngularFormValue(id, { value: exportValue });
+        this._ngxForms.updateAngularFormValue(id, { value: changeEx });
         // #1737 end of modification by ngx-extended-pdf-viewer
 
         event.preventDefault();
@@ -2765,9 +2762,10 @@ class ChoiceWidgetAnnotationElement extends WidgetAnnotationElement {
           {
             id,
             name: "Keystroke",
-            value: selectedValues,
-            change,
-            changeEx: exportValue,
+            value,
+            change: selectedValues,
+            changeEx,
+            changeIndices,
             willCommit: false,
             commitKey: 1,
             keyDown: false,
@@ -2792,13 +2790,10 @@ class ChoiceWidgetAnnotationElement extends WidgetAnnotationElement {
         event => event.target.value
       );
     } else {
-      // #3306 modified by ngx-extended-pdf-viewer
-      const ngxForms = this._ngxForms;
-      // #3306 end of modification by ngx-extended-pdf-viewer
-      selectElement.addEventListener("input", function (event) {
-        storage.setValue(id, { value: getValue(/* isExport */ true) });
+      selectElement.addEventListener("input", () => {
+        const { value } = storeSelection();
         // #1737 modified by ngx-extended-pdf-viewer
-        ngxForms.updateAngularFormValue(id, { value: getValue(/* isExport */ true) });
+        this._ngxForms.updateAngularFormValue(id, { value });
         // #1737 end of modification by ngx-extended-pdf-viewer
       });
     }

@@ -183,7 +183,7 @@ function getTextAdvance(text, metrics, codePoints) {
 
 /**
  * Add to the metrics of a generated font the advances of some text drawn with
- * another one, unless a character would get another advance.
+ * another one, unless a character or a kerning pair would get another advance.
  * @param {object} target - See `TextLayerFonts.getMetrics`.
  * @param {object} source - The metrics of the font drawing the text.
  * @param {Array<object>} glyphs - The glyphs drawn with the source font.
@@ -193,18 +193,34 @@ function mergeTextAdvances(target, source, glyphs) {
   if (target === source) {
     return true;
   }
-  const { advances, advanceScale } = target;
-  // One unit in the coarser of the two fonts.
-  const tolerance =
-    (1000 * Math.max(advanceScale, source.advanceScale)) / UNITS_PER_EM;
+  const { advances, pdfAdvances, advanceScale } = target;
+  // Allow one PDF unit plus the rounding of two unscaled kerning values.
+  const tolerance = 1 + 1000 / UNITS_PER_EM;
   const added = new Map();
-  for (const { unicode } of glyphs) {
+  let previous;
+  for (const { unicode, space } of glyphs) {
+    if (space) {
+      previous = undefined;
+    }
     for (const char of unicode) {
       const codePoint = getAdvanceCodePoint(char);
+      if (!isZeroWidth(char)) {
+        if (previous !== undefined) {
+          const pair = getKerningKey(previous, codePoint);
+          if (
+            Math.abs(
+              (target.kerning.get(pair) ?? 0) - (source.kerning.get(pair) ?? 0)
+            ) > tolerance
+          ) {
+            return false;
+          }
+        }
+        previous = codePoint;
+      }
       if (added.has(codePoint)) {
         continue;
       }
-      const advance = source.advances.get(codePoint);
+      const advance = source.pdfAdvances.get(codePoint);
       // The contextual forms have their own advances.
       if (
         advance === undefined ||
@@ -214,19 +230,24 @@ function mergeTextAdvances(target, source, glyphs) {
         return false;
       }
       const current = advances.get(codePoint);
-      if (current === undefined) {
-        const quantized = quantizeAdvance(advance, advanceScale);
-        if (advance > MAX_ADVANCE * advanceScale || (!quantized && advance)) {
-          return false;
-        }
-        added.set(codePoint, quantized);
-      } else if (Math.abs(current - advance) > tolerance) {
+      const width = current ?? quantizeAdvance(advance, advanceScale);
+      // The subsets of a font can round a width differently, and a font
+      // matrix can make it inexact.
+      if (
+        width > MAX_ADVANCE * advanceScale ||
+        (!width && advance > 0) ||
+        Math.abs((pdfAdvances.get(codePoint) ?? advance) - advance) > 1 + 1e-6
+      ) {
         return false;
+      }
+      if (current === undefined) {
+        added.set(codePoint, width);
       }
     }
   }
-  for (const [codePoint, advance] of added) {
-    advances.set(codePoint, advance);
+  for (const [codePoint, width] of added) {
+    advances.set(codePoint, width);
+    pdfAdvances.set(codePoint, source.pdfAdvances.get(codePoint));
   }
   return true;
 }
@@ -379,21 +400,48 @@ function addKerningSample(samples, key, advance) {
   }
 }
 
+function isKerningCandidate(value, count, minCount) {
+  const magnitude = Math.abs(value);
+  return (
+    // Values below half a step belong to the zero bin.
+    magnitude >= GAP_STEP / 2 &&
+    magnitude <= 1000 &&
+    (count >= 2 || (value < 0 && value >= -MAX_SINGLE_KERNING)) &&
+    count >= minCount
+  );
+}
+
+function getKerningCandidate(counts) {
+  const minCount = MIN_KERNING_SHARE * Math.sumPrecise(counts.values());
+  const mode = getMostFrequent(counts);
+  const modeCount = counts.get(mode);
+  // Averaging would shift the value of a pair kerned consistently enough.
+  if (isKerningCandidate(mode, modeCount, minCount)) {
+    return { value: mode, count: modeCount };
+  }
+
+  // Noise in the glyph positions can split one kerning value between two
+  // neighboring bins, so count each bin with the next one.
+  let value = NaN,
+    count = 0;
+  for (const [bin, binCount] of counts) {
+    const nextBin = bin + GAP_STEP;
+    const nextCount = counts.get(nextBin) ?? 0;
+    const total = binCount + nextCount;
+    if (total > count) {
+      value = (bin * binCount + nextBin * nextCount) / total;
+      count = total;
+    }
+  }
+  return isKerningCandidate(value, count, minCount) ? { value, count } : null;
+}
+
 function selectKerningPairs(samples) {
   const candidates = [];
   for (const [key, counts] of samples) {
-    if (!counts) {
-      continue;
-    }
-    const value = getMostFrequent(counts);
-    const count = counts.get(value);
-    if (
-      value &&
-      Math.abs(value) <= 1000 &&
-      (count >= 2 || (value < 0 && value >= -MAX_SINGLE_KERNING)) &&
-      count >= MIN_KERNING_SHARE * Math.sumPrecise(counts.values())
-    ) {
-      candidates.push({ key, value, count });
+    const candidate = counts && getKerningCandidate(counts);
+    if (candidate) {
+      candidates.push({ key, ...candidate });
     }
   }
   if (candidates.length > MAX_KERNING_PAIRS) {
@@ -1121,7 +1169,8 @@ class TextLayerFonts {
    * @param {number} advance - In 1/1000 em.
    */
   addGlyph(font, unicode, advance) {
-    if (!unicode) {
+    // The font can't encode a negative advance.
+    if (!unicode || advance < 0) {
       return;
     }
     const { advances, ligatures } = this.#getStats(font);
@@ -1251,6 +1300,7 @@ class TextLayerFonts {
       0x20,
       Math.max(DEFAULT_SPACE_ADVANCE, (advanceScale * 1000) / UNITS_PER_EM)
     );
+    const pdfAdvances = new Map(advances);
     // Keep the fitter in PDF units, using the same advances as the font.
     for (const widths of advanceMaps) {
       for (const [key, value] of widths) {
@@ -1277,6 +1327,7 @@ class TextLayerFonts {
     }
     return {
       advances,
+      pdfAdvances,
       kerning,
       advanceScale,
       spaceAdvance: advances.get(0x20),
@@ -1323,6 +1374,7 @@ class TextLayerFonts {
 export {
   addLigature,
   buildTextLayerFont,
+  getAdvanceCodePoints,
   getJoinedAdvances,
   getKerningKey,
   getTextAdvance,
