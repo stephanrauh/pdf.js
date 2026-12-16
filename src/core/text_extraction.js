@@ -56,7 +56,7 @@ const SIMPLE_RTL_TEXT =
 // The Arabic letters joined by the browser, unlike the presentation forms.
 const CURSIVE_REGEXP =
   /[[\p{sc=Arabic}&&\p{L}]--[\ufb50-\ufdff\ufe70-\ufefc]]/v;
-const MIN_SPACE_GAP = 30;
+const FORMAT_ONLY_ACTUAL_TEXT = Symbol("format-only ActualText");
 // Firefox rounds spacing below this size to zero at 100% zoom.
 const MIN_CSS_SPACING = 1 / 160;
 const MAX_GLYPH_OVERLAP = 200;
@@ -89,8 +89,8 @@ const MAX_SPACE_WIDTH = 333; // thousandths of an em
 const TYPE3_SPACE_FACTOR = 0.25;
 // In page units, for the edges of adjacent items.
 const EDGE_TOLERANCE = 1e-3;
-// The difference of ascent or descent between two fonts sharing a span.
-const MAX_METRICS_DIFF = 0.1; // em
+// One-em spans shifted by up to 1/9 em overlap by at least 80% of their union.
+const MAX_ASCENT_SHIFT = 1 / 9; // em
 
 // Offsets and advances along the baseline are in thousandths of an em.
 function transformAt(transform, offset, vertical) {
@@ -140,16 +140,28 @@ function getSpaceThreshold(spaceWidth, leftAdvance, rightAdvance) {
   );
 }
 
-// A TJ can cancel a negative Tc, so the glyphs still touch.
-function isVisibleSpace(gap, charSpacing) {
-  return charSpacing >= 0 || gap > MIN_SPACE_THRESHOLD;
-}
-
-function isSpaceGap(gap, spacing, explicit, spaceWidth, left, right) {
+function isSpaceGap(
+  gap,
+  charSpacing,
+  explicit,
+  spaceWidth,
+  leftAdvance,
+  rightAdvance,
+  tracking = 0
+) {
+  // A whitespace glyph separates words even when the next glyph is moved
+  // back over it (ISO 32000-2, 14.8.2.6.2).
+  if (explicit) {
+    return true;
+  }
+  // Tracking can occupy part of a word gap already encoded by the author.
+  const threshold =
+    (tracking > 0 ? 0.8 : 1) *
+    getSpaceThreshold(spaceWidth, leftAdvance, rightAdvance);
+  // A TJ can cancel a negative Tc, so the glyphs still touch.
   return (
-    (explicit && gap > MIN_SPACE_GAP) ||
-    (gap - spacing > getSpaceThreshold(spaceWidth, left, right) &&
-      isVisibleSpace(gap, spacing))
+    gap - charSpacing - tracking > threshold &&
+    (charSpacing >= 0 || gap > MIN_SPACE_THRESHOLD)
   );
 }
 
@@ -937,8 +949,10 @@ class TextRuns {
         }
         // A gap to a mirrored glyph isn't measured from its edge. Far on the
         // left, RTL text can be a word drawn before the one on its left.
+        // A whitespace glyph still separates the words when the next one
+        // overlaps the previous glyph but starts after its origin.
         if (
-          !backwards &&
+          (!backwards || (this.#space && !rtl && !movesBack)) &&
           !farRTL &&
           a * pa + b * pb > 0 &&
           isSpaceGap(
@@ -1400,21 +1414,19 @@ function inferSpaces({ glyphs, spaceWidth }, fonts, font, unmirrored) {
       // A line-positioning operator starts a new tracking measurement. There
       // is no inferred tracking across the boundary between measurements.
       const pairTracking = i === start ? 0 : tracking;
-      const adjustedGap = gap - left.charSpacing - pairTracking;
-      const threshold = getSpaceThreshold(
+      right.space = isSpaceGap(
+        gap,
+        left.charSpacing,
+        right.space,
         spaceWidth,
         left.advance,
-        right.advance
+        right.advance,
+        pairTracking
       );
-      // Tracking also increases word spacing, but can occupy part of a word
-      // gap already encoded by the author.
-      right.space = right.space
-        ? gap > MIN_SPACE_GAP
-        : adjustedGap > (pairTracking > 0 ? 0.8 : 1) * threshold &&
-          isVisibleSpace(gap, left.charSpacing);
       if (!fonts) {
         continue;
       }
+      const adjustedGap = gap - left.charSpacing - pairTracking;
       if (right.space) {
         if (adjustedGap > 0) {
           fonts.addSpaceGap(font, adjustedGap);
@@ -2497,14 +2509,6 @@ function markLineEnd(items) {
   }
 }
 
-// A span is placed with the ascent and descent of its font. Two unknown metrics
-// are handled alike.
-function haveCloseVerticalMetrics(a, b) {
-  const isClose = (x, y) =>
-    Math.abs(x - y) <= MAX_METRICS_DIFF || (Number.isNaN(x) && Number.isNaN(y));
-  return a && b && isClose(a.ascent, b.ascent) && isClose(a.descent, b.descent);
-}
-
 // Whether a run can be fitted, with its text being its glyphs in visual order.
 function canFitRun({ run, item, unmirrored }) {
   const { str, dir } = item;
@@ -2519,7 +2523,7 @@ function canFitRun({ run, item, unmirrored }) {
 }
 
 // Join two consecutive entries in reading order.
-function mergeEntries(previous, next, space, { getMetrics, styles }) {
+function mergeEntries(previous, next, space, getMetrics) {
   const previousRun = previous.run,
     nextRun = next?.run;
   const { dir } = previous.item;
@@ -2553,14 +2557,21 @@ function mergeEntries(previous, next, space, { getMetrics, styles }) {
   ) {
     return null;
   }
-  if (
-    !haveCloseVerticalMetrics(
-      styles[previousRun.fontName],
-      styles[nextRun.fontName]
-    )
-  ) {
+  const previousMetrics = getMetrics(previousRun.fontName),
+    nextMetrics = getMetrics(nextRun.fontName);
+  if (!previousMetrics || !nextMetrics) {
     return null;
   }
+  // Keep the original ascents so repeated merges can't move glyphs farther
+  // from their original span boxes.
+  const minAscent = Math.min(
+    previousRun.minAscent ?? previousMetrics.ascent,
+    nextRun.minAscent ?? nextMetrics.ascent
+  );
+  const maxAscent = Math.max(
+    previousRun.maxAscent ?? previousMetrics.ascent,
+    nextRun.maxAscent ?? nextMetrics.ascent
+  );
   let pair;
   if (!space) {
     const last = getAdvanceCodePoints(left.unicode).at(-1);
@@ -2569,18 +2580,25 @@ function mergeEntries(previous, next, space, { getMetrics, styles }) {
       pair = getKerningKey(last, start);
     }
   }
-  // Either font can draw the join, provided the other run fits into it.
+  // Either font can draw the join, provided the other run fits into it. Try
+  // the longer run's font first.
+  const candidates = [
+    [previousRun, previousMetrics, nextRun, nextMetrics],
+    [nextRun, nextMetrics, previousRun, previousMetrics],
+  ];
+  if (nextRun.glyphs.length > previousRun.glyphs.length) {
+    candidates.reverse();
+  }
   let fontName;
-  for (const [target, source] of [
-    [previousRun, nextRun],
-    [nextRun, previousRun],
-  ]) {
-    const targetMetrics = getMetrics(target.fontName),
-      sourceMetrics = getMetrics(source.fontName);
-    if (!targetMetrics || !sourceMetrics) {
-      return null;
+  for (const [target, targetMetrics, source, sourceMetrics] of candidates) {
+    const { ascent, kerning } = targetMetrics;
+    if (
+      maxAscent - ascent > MAX_ASCENT_SHIFT ||
+      ascent - minAscent > MAX_ASCENT_SHIFT
+    ) {
+      continue;
     }
-    const kern = targetMetrics.kerning.get(pair) ?? 0;
+    const kern = kerning.get(pair) ?? 0;
     const tolerance = kern ? POSITION_TOLERANCE / scale : MIN_SPACE_THRESHOLD;
     if (
       (space || Math.abs(gap - left.charSpacing - kern) <= tolerance) &&
@@ -2604,6 +2622,8 @@ function mergeEntries(previous, next, space, { getMetrics, styles }) {
     ...first,
     fontName,
     glyphs,
+    minAscent,
+    maxAscent,
     hasLigatures: first.hasLigatures || second.hasLigatures,
     hasEOL: next.hasEOL,
   };
@@ -2616,7 +2636,7 @@ function mergeEntries(previous, next, space, { getMetrics, styles }) {
   };
 }
 
-function mergeRuns(entries, fitting, reordered = false) {
+function mergeRuns(entries, getMetrics, reordered = false) {
   const merged = [];
   for (let i = 0, ii = entries.length; i < ii; i++) {
     const entry = entries[i];
@@ -2630,7 +2650,7 @@ function mergeRuns(entries, fitting, reordered = false) {
     const joined =
       previous?.run &&
       (reordered || !previous.hasEOL) &&
-      mergeEntries(previous, next, space, fitting);
+      mergeEntries(previous, next, space, getMetrics);
     if (joined) {
       merged[merged.length - 1] = joined;
       if (separateSpace) {
@@ -2643,9 +2663,8 @@ function mergeRuns(entries, fitting, reordered = false) {
   return merged;
 }
 
-function layoutBidiLines(entries, fitting) {
+function layoutBidiLines(entries, getMetrics) {
   const items = [];
-  const getMetrics = fitting?.getMetrics;
   // Mirroring can add glyphs to the fonts, so order all lines before fitting.
   const ordered = getMetrics ? [] : null;
   const emit = ordered ? entry => ordered.push(entry) : emitItem;
@@ -2751,7 +2770,7 @@ function layoutBidiLines(entries, fitting) {
   flushLine();
 
   if (ordered) {
-    for (const entry of mergeRuns(ordered, fitting, true)) {
+    for (const entry of mergeRuns(ordered, getMetrics, true)) {
       emitItem(entry);
     }
   }
@@ -2950,7 +2969,7 @@ class TextExtraction {
     // Preserve the drawn text for format-only replacements, e.g. a
     // discretionary hyphen needed by Find.
     if (/^\p{Cf}+$/u.test(text)) {
-      return null;
+      return FORMAT_ONLY_ACTUAL_TEXT;
     }
     return new ActualText(
       enableNormalization ? normalizeUnicode(text) : text,
@@ -3024,13 +3043,13 @@ class TextExtraction {
     return true;
   }
 
-  #layoutItems(entries, fitting) {
+  #layoutItems(entries, getMetrics) {
     if (this.#hasRTL) {
-      return layoutBidiLines(entries, fitting);
+      return layoutBidiLines(entries, getMetrics);
     }
     const items = [];
-    for (const entry of fitting ? mergeRuns(entries, fitting) : entries) {
-      appendUnorderedItem(entry, fitting?.getMetrics, items);
+    for (const entry of getMetrics ? mergeRuns(entries, getMetrics) : entries) {
+      appendUnorderedItem(entry, getMetrics, items);
     }
     return items;
   }
@@ -3068,7 +3087,7 @@ class TextExtraction {
     const getFontMetrics = font =>
       metrics.getOrInsertComputed(font, computeMetrics);
     const getMetrics = name => getFontMetrics(this.#fonts.get(name));
-    const items = this.#layoutItems(entries, { getMetrics, styles });
+    const items = this.#layoutItems(entries, getMetrics);
     compactSpaces(items, getMetrics);
 
     const textLayerFonts = new Map();
@@ -3090,4 +3109,4 @@ class TextExtraction {
   }
 }
 
-export { TextExtraction, TextRuns };
+export { FORMAT_ONLY_ACTUAL_TEXT, TextExtraction, TextRuns };
