@@ -1720,6 +1720,12 @@ class PDFViewer {
       }
       this._pages = this.#savedPageViews;
       this.#savedPageViews = null;
+      // #2943 modified by ngx-extended-pdf-viewer: put the pages back into
+      // their spreads
+      if (viewerElement && this._spreadMode !== SpreadMode.NONE) {
+        this._updateSpreadMode();
+      }
+      // #2943 end of modification by ngx-extended-pdf-viewer
       return;
     }
 
@@ -1777,6 +1783,12 @@ class PDFViewer {
         fragment.append(div);
       }
       viewerElement.replaceChildren(fragment);
+      // #2943 modified by ngx-extended-pdf-viewer: replaceChildren() dropped
+      // the spreads, so the two-page layout fell back to one column
+      if (this._spreadMode !== SpreadMode.NONE) {
+        this._updateSpreadMode();
+      }
+      // #2943 end of modification by ngx-extended-pdf-viewer
     }
 
     setTimeout(() => {
