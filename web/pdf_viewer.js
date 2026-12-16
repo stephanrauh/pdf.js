@@ -1735,6 +1735,13 @@ class PDFViewer {
         for (let i = 0, ii = this.#savedPageViews.length; i < ii; i++) {
           const page = this.#savedPageViews[i];
           page.updatePageNumber(i + 1);
+          // #2943 modified by ngx-extended-pdf-viewer: a deleted page keeps its
+          // number, so updatePageNumber() skips it, and getPage() went on
+          // returning the page that had moved into its place
+          if (page.pdfPage) {
+            page.pdfPage.pageNumber = i + 1;
+          }
+          // #2943 end of modification by ngx-extended-pdf-viewer
           fragment.append(page.div);
         }
         viewerElement.replaceChildren(fragment);
