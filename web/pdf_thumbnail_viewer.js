@@ -528,10 +528,42 @@ class PDFThumbnailViewer {
   }
 
   // #2943 modified by ngx-extended-pdf-viewer
-  swapThumbnails(prevIndex, newIndex) {
-    let prevIndexPage = this._thumbnails[prevIndex].pdfPage
-    this._thumbnails[prevIndex].setPdfPage(this._thumbnails[newIndex].pdfPage);
-    this._thumbnails[newIndex].setPdfPage(prevIndexPage);
+  /**
+   * Moves a page as dragging its thumbnail does (see #onStopDragging), so
+   * PDFViewerApplication.movePage() and the sidebar edit the same PagesMapper.
+   * @param {number} fromPageNumber - 1-based, as the user sees the pages.
+   * @param {number} toPageNumber - 1-based position after the move.
+   * @returns {boolean} false if the thumbnails haven't been created yet: then
+   *   the caller edits the PagesMapper itself.
+   */
+  movePage(fromPageNumber, toPageNumber) {
+    const pagesMapper = this.#pagesMapper;
+    if (this._thumbnails.length !== pagesMapper?.pagesNumber) {
+      return false;
+    }
+    this._thumbnails[this._currentPageNumber - 1]?.toggleCurrent(/* isCurrent = */ false);
+    this._currentPageNumber = -1;
+
+    // movePages() expects the insertion index in the list before the move.
+    const newIndex = toPageNumber > fromPageNumber ? toPageNumber : toPageNumber - 1;
+    pagesMapper.movePages(new Set([fromPageNumber]), [fromPageNumber], newIndex);
+
+    // Unlike a drop, this doesn't move the focus into the sidebar: the caller
+    // shows the moved page.
+    this.#updateThumbnails(fromPageNumber);
+    this.#thumbnailsPositions = null;
+    setTimeout(() => this.forceRendering(), 0);
+
+    this.#selectedPages?.clear();
+    this.#toggleMenuEntries(false);
+    this.#updateStatus("select");
+
+    this.eventBus.dispatch("pagesedited", {
+      source: this,
+      pagesMapper,
+      type: "move",
+    });
+    return true;
   }
   // #2943 end of modification by ngx-extended-pdf-viewer
 

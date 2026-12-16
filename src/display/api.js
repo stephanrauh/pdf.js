@@ -1025,23 +1025,19 @@ class PDFDocumentProxy {
     return this._transport.getData();
   }
 
-  // #2943 modified by ngx-extended-pdf-viewer
   /**
    * @param {function(Array<object>): Promise<Uint8Array | null>} [printToPDF] -
    *   Firefox-only platform appearance renderer. It receives ordered
    *   `{ data }` entries and returns a PDF with one page per entry, or `null`.
    *   Each page must place its appearance in
    *   `[0, 0, data.width, data.height]`, with dimensions in points.
-   * @param {Array<number>} [pageOrder] - 1-based page numbers in the order
-   *   the pages are written to the saved document (#2943).
    * @returns {Promise<Uint8Array<ArrayBuffer>>} A promise that is
    *   resolved with a {Uint8Array<ArrayBuffer>} containing the
    *   full data of the saved document.
    */
-  saveDocument(printToPDF = null, pageOrder = null) {
-    return this._transport.saveDocument(printToPDF, pageOrder);
+  saveDocument(printToPDF) {
+    return this._transport.saveDocument(printToPDF);
   }
-  // #2943 end of modification by ngx-extended-pdf-viewer
 
   /**
    * @typedef {object} PageInfo
@@ -2897,8 +2893,7 @@ class WorkerTransport {
     return this.messageHandler.sendWithPromise("GetData", null);
   }
 
-  // #2943 modified by ngx-extended-pdf-viewer
-  saveDocument(printToPDF = null, pageOrder = null) {
+  saveDocument(printToPDF = null) {
     if (this.annotationStorage.size <= 0) {
       warn(
         "saveDocument called while `annotationStorage` is empty, " +
@@ -2922,7 +2917,6 @@ class WorkerTransport {
           annotationStorage: map,
           supportsPrintToPDF: this.#printToPDF !== null,
           filename: this.#fullReader?.filename ?? null,
-          pageOrder: pageOrder
         },
         transfer
       )
@@ -2931,7 +2925,6 @@ class WorkerTransport {
         this.annotationStorage.resetModified();
       });
   }
-  // #2943 end of modification by ngx-extended-pdf-viewer
 
   extractPages(pageInfos, copyLevels = null) {
     const params = {

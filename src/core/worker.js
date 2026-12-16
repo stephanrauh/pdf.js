@@ -38,7 +38,6 @@ import { PDFEditor } from "./editor/pdf_editor.js";
 import { PDFWorkerStream } from "./worker_stream.js";
 import { stringToPDFString } from "./string_utils.js";
 import { StructTreeRoot } from "./struct_tree.js";
-import {Catalog} from "./catalog.js";
 
 // modified by ngx-extended-pdf-viewer #358
 // (several not-so-old browsers don't implement Promise.allSettled())
@@ -755,7 +754,6 @@ class WorkerMessageHandler {
       }
     }
 
-    // #2943 modified by ngx-extended-pdf-viewer
     handler.on(
       "SaveDocument",
       async function ({
@@ -764,7 +762,6 @@ class WorkerMessageHandler {
         annotationStorage,
         supportsPrintToPDF,
         filename,
-        pageOrder = null,
       }) {
         const globalPromises = [
           pdfManager.requestLoadedStream(),
@@ -776,38 +773,6 @@ class WorkerMessageHandler {
         ];
         const changes = new RefMap();
         const promises = [];
-
-        // #2943 modified by ngx-extended-pdf-viewer
-        if (Array.isArray(pageOrder)) {
-          const xref = await pdfManager.ensureDoc("xref");
-          // #2995 modified by ngx-extended-pdf-viewer
-          const catalog = new Catalog(pdfManager, xref, {
-            enableOpenActionJavaScript: pdfManager.enableOpenActionJavaScript,
-            enableCatalogAAJavaScript: pdfManager.enableCatalogAAJavaScript,
-          });
-          // #2995 end of modification by ngx-extended-pdf-viewer
-          const allPagesDicts = await catalog.getAllPageDicts();
-          const pageEntries = Array.from(allPagesDicts.entries());
-          const pagesRef = catalog.cloneDict().getRaw("Pages");
-          const pagesDict = await xref.fetchIfRefAsync(pagesRef);
-          const newPagesDict = pagesDict.clone();
-
-          // Update Kids using the Refs of the pages.
-          // (Use the public `Dict.set()` API — pdf.js v6 made the internal
-          // map private (#map), so the previous `_map.set(...)` access
-          // crashed with "Cannot read properties of undefined (reading
-          // 'set')" on save.)
-          const updatedKids = pageOrder.map(i => pageEntries[i - 1][1][1]);
-          newPagesDict.set("Kids", updatedKids);
-          for (const kidRef of updatedKids) {
-            const kidDict = await xref.fetchIfRefAsync(kidRef);
-            kidDict.set("Parent", pagesRef);
-            changes.put(kidRef, { data: kidDict });
-          }
-
-          changes.put(pagesRef, { data: newPagesDict });
-        }
-    	// #2943 end of modification by ngx-extended-pdf-viewer
 
         const newAnnotationsByPage = !isPureXfa
           ? getNewAnnotationsMap(annotationStorage)

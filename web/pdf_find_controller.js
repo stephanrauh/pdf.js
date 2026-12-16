@@ -981,6 +981,18 @@ class PDFFindController {
     const matches = [];
     let match;
     while ((match = query.exec(pageContent)) !== null) {
+      // modified by ngx-extended-pdf-viewer
+      // A regular expression such as /^/ or /a*/ can match the empty
+      // string. exec() doesn't move on after an empty match, so the loop
+      // never ended and froze the browser tab. An empty match can't be
+      // highlighted anyway: skip it, and step over one character (a code
+      // point in Unicode mode).
+      if (match[0].length === 0) {
+        const codePoint = query.unicode ? pageContent.codePointAt(query.lastIndex) : undefined;
+        query.lastIndex += codePoint > 0xffff ? 2 : 1;
+        continue;
+      }
+      // end of modification by ngx-extended-pdf-viewer
       if (
         entireWord &&
         !isEntireWord(pageContent, match.index, match[0].length)
