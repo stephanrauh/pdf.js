@@ -209,9 +209,6 @@ appConfig: null,
   _caretBrowsing: null,
   _isScrolling: false,
   editorUndoBar: null,
-  // #2943 modified by ngx-extended-pdf-viewer
-  pageOrder: null,
-  // #2943 end of modification by ngx-extended-pdf-viewer
   _printPermissionPromise: null,
   // Only used to keep the preloaded icons alive, see `_preloadIcons`.
   _preloadedIcons: null,
@@ -1766,8 +1763,7 @@ appConfig: null,
     );
   },
 
-  // #2943 modified by ngx-extended-pdf-viewer
-  async save({ flatten = false, intent = "print", pageOrder = null } = {}) {
+  async save({ flatten = false, intent = "print" } = {}) {
     if (!this.downloadManager) {
       if (typeof PDFJSDev !== "undefined" && PDFJSDev.test("TESTING")) {
         this.eventBus.dispatch("downloadskipped", { source: this });
@@ -1795,7 +1791,6 @@ appConfig: null,
         printToPDF: this.externalServices.printToPDF,
         flatten,
         intent,
-        pageOrder, // #2943 modified by ngx-extended-pdf-viewer
       });
       this.downloadManager.download(
         data,
@@ -1887,21 +1882,10 @@ appConfig: null,
         });
       } else {
         const { pdfDocument } = this;
-        // #2943 modified by ngx-extended-pdf-viewer
-        // A reordered page sequence also requires a save.
-        const pagesReordered = !this.pageOrder.every(
-          (value, index, array) => index === 0 || value >= array[index - 1]
-        );
         // Flattening requires a save even without edits.
         const mustSave =
-          pdfDocument &&
-          (flatten ||
-            pdfDocument.annotationStorage.size > 0 ||
-            pagesReordered);
-        await (mustSave
-          ? this.save({ flatten, intent, pageOrder: this.pageOrder })
-          : this.download());
-        // #2943 end of modification by ngx-extended-pdf-viewer
+          pdfDocument && (flatten || pdfDocument.annotationStorage.size > 0);
+        await (mustSave ? this.save({ flatten, intent }) : this.download());
       }
       delete this._mergedDocumentNeedsSaving;
     } finally {
@@ -1912,44 +1896,45 @@ appConfig: null,
 
   // #2943 modified by ngx-extended-pdf-viewer
   movePageUp(event) {
-    if(event.source.pageNumber <= 1) return
-    this.pdfViewer.swapPages(event.source.pageNumber - 1, event.source.pageNumber - 2);
-    this.pdfThumbnailViewer.swapThumbnails(event.source.pageNumber - 1, event.source.pageNumber - 2);
-    this.page = event.source.pageNumber - 1;
-    [this.pageOrder[event.source.pageNumber - 2], this.pageOrder[event.source.pageNumber - 1]] = [this.pageOrder[event.source.pageNumber - 1], this.pageOrder[event.source.pageNumber - 2]];
+    this.movePage(event.source.pageNumber, event.source.pageNumber - 1);
   },
 
   movePageDown(event) {
-    if(event.source.pageNumber === this.pdfDocument.numPages) return
-    this.pdfViewer.swapPages(event.source.pageNumber - 1, event.source.pageNumber);
-    this.pdfThumbnailViewer.swapThumbnails(event.source.pageNumber - 1, event.source.pageNumber);
-    this.page = event.source.pageNumber + 1;
-    [this.pageOrder[event.source.pageNumber - 1], this.pageOrder[event.source.pageNumber]] = [this.pageOrder[event.source.pageNumber], this.pageOrder[event.source.pageNumber - 1]];
+    this.movePage(event.source.pageNumber, event.source.pageNumber + 1);
   },
 
-  movePage(prevPageIndex, newPageIndex) {
-    if (prevPageIndex < 1 || prevPageIndex > this.pdfDocument.numPages || newPageIndex < 1 || newPageIndex > this.pdfDocument.numPages) return;
-
-    const prevPageNumber = prevPageIndex - 1;
-    const newPageNumber = newPageIndex - 1;
-
-    if (prevPageNumber < newPageNumber) {
-      // Move page down
-      for (let i = prevPageNumber; i < newPageNumber; i++) {
-        this.pdfViewer.swapPages(i, i + 1);
-        this.pdfThumbnailViewer.swapThumbnails(i, i + 1);
-        [this.pageOrder[i], this.pageOrder[i + 1]] = [this.pageOrder[i + 1], this.pageOrder[i]];
-      }
-    } else if (prevPageNumber > newPageNumber) {
-      // Move page up
-      for (let i = prevPageNumber; i > newPageNumber; i--) {
-        this.pdfViewer.swapPages(i, i - 1);
-        this.pdfThumbnailViewer.swapThumbnails(i, i - 1);
-        [this.pageOrder[i], this.pageOrder[i - 1]] = [this.pageOrder[i - 1], this.pageOrder[i]];
-      }
+  /**
+   * Moves a page as dragging its thumbnail in the sidebar does: both edit the
+   * document's PagesMapper, so the viewer, the download, export() and printing
+   * all see the same page order.
+   * @param {number} fromPageNumber - 1-based, as the user sees the pages.
+   * @param {number} toPageNumber - 1-based position after the move.
+   */
+  movePage(fromPageNumber, toPageNumber) {
+    const { pdfDocument } = this;
+    const pagesCount = this.pdfViewer.pagesCount;
+    if (
+      !pdfDocument ||
+      fromPageNumber === toPageNumber ||
+      !(fromPageNumber >= 1 && fromPageNumber <= pagesCount) ||
+      !(toPageNumber >= 1 && toPageNumber <= pagesCount)
+    ) {
+      return;
     }
-
-    this.page = newPageIndex;
+    if (!this.pdfThumbnailViewer?.movePage(fromPageNumber, toPageNumber)) {
+      const { pagesMapper } = pdfDocument;
+      pagesMapper.movePages(
+        new Set([fromPageNumber]),
+        [fromPageNumber],
+        toPageNumber > fromPageNumber ? toPageNumber : toPageNumber - 1
+      );
+      this.eventBus.dispatch("pagesedited", {
+        source: this,
+        pagesMapper,
+        type: "move",
+      });
+    }
+    this.page = toPageNumber;
   },
   // #2943 end of modification by ngx-extended-pdf-viewer
 
@@ -1957,7 +1942,10 @@ appConfig: null,
   // #3314 modified by ngx-extended-pdf-viewer
   // `flatten` and `intent` as in `SaveDocumentParameters`; flattening for print
   // runs the WillPrint/DidPrint scripts instead of WillSave/DidSave, as save() does.
-  async _exportWithAnnotations({ flatten = false, intent = "print" } = {}) {
+  async _exportWithAnnotations({
+    flatten = false,
+    intent = "print",
+  } = {}) {
     if (this._saveInProgress) {
       throw new Error(`Already downloading`);
     }
@@ -2015,11 +2003,54 @@ appConfig: null,
   },
 
   // #3314 modified by ngx-extended-pdf-viewer
-  // Flattening requires a save even without edits.
+  // The exported document is the document the download button saves: with the
+  // pages deleted, copied or moved in the sidebar or by movePage(), with the
+  // edits, and flattened if asked to. Exporting the file itself would bring
+  // back pages the user has deleted.
   async export(options = {}) {
-    return options.flatten || this.pdfDocument?.annotationStorage.size > 0
-      ? this._exportWithAnnotations(options)
+    const { flatten = false, intent = "print" } = options;
+    if (this.pdfThumbnailViewer?.hasStructuralChanges()) {
+      return this._exportWithPageChanges({ flatten, intent });
+    }
+    // Flattening requires a save even without edits.
+    return flatten || this.pdfDocument?.annotationStorage.size > 0
+      ? this._exportWithAnnotations({ flatten, intent })
       : this._exportWithoutAnnotations();
+  },
+
+  // As onSavePages(), but returns the document instead of downloading it.
+  async _exportWithPageChanges({ flatten, intent }) {
+    this._ensureDownloadComplete();
+    const { pdfDocument } = this;
+    const { pageInfos, copyLevels } =
+      this.pdfThumbnailViewer.getStructuralChanges();
+    const isPrinting = flatten && intent === "print";
+    let data;
+    try {
+      if (
+        isPrinting &&
+        !(await this._dispatchWillPrintForSaving(pdfDocument))
+      ) {
+        throw new Error(
+          "Error when saving the document: the document was replaced"
+        );
+      }
+      data = await pdfDocument.extractPages(pageInfos, copyLevels, {
+        printToPDF: this.externalServices.printToPDF,
+        flatten,
+        intent,
+      });
+    } finally {
+      if (isPrinting && pdfDocument === this.pdfDocument) {
+        await this.pdfScriptingManager.dispatchDidPrint();
+      }
+    }
+    if (!data) {
+      throw new Error(
+        "Error when saving the document: the pages couldn't be extracted"
+      );
+    }
+    return new Blob([data], { type: "application/pdf" });
   },
   // #3314 end of modification by ngx-extended-pdf-viewer
   // #1685 end of modification by ngx-extended-pdf-viewer
@@ -2405,9 +2436,6 @@ appConfig: null,
 
     this._initializePageLabels(pdfDocument);
     this._initializeMetadata(pdfDocument);
-    // #2943 modified by ngx-extended-pdf-viewer
-    this._initializePageOrder(pdfDocument);
-    // #2943 end of modification by ngx-extended-pdf-viewer
   },
 
   /**
@@ -2568,18 +2596,6 @@ appConfig: null,
 
     this.eventBus.dispatch("metadataloaded", { source: this });
   },
-
-  // #2943 modified by ngx-extended-pdf-viewer
-  /**
-   * @private
-   */
-  async _initializePageOrder(pdfDocument) {
-    if (pdfDocument !== this.pdfDocument) {
-      return; // The document was closed while the page order resolved.
-    }
-    this.pageOrder = Array.from({length: this.pdfDocument.numPages}, (_, i) => i + 1);
-  },
-  // #2943 end of modification by ngx-extended-pdf-viewer
 
   /**
    * @private
@@ -2961,9 +2977,6 @@ appConfig: null,
           config.getPrintConfig()
         ),
       printAnnotationStoragePromise: this._printAnnotationStoragePromise,
-      // #2943 modified by ngx-extended-pdf-viewer
-      pageOrder: this.pageOrder,
-      // #2943 end of modification by ngx-extended-pdf-viewer
       eventBus: this.pdfViewer.eventBus, // #588 modified by ngx-extended-pdf-viewer
       cspPolicyService: this.cspPolicyService, // #2362 modified by ngx-extended-pdf-viewer
     });

@@ -725,9 +725,6 @@ class PDFDataRangeTransport {
  *   Firefox-only callback receiving ordered `{ data }` entries. Returns a PDF
  *   with one page per entry, or `null`. Place each appearance within
  *   `[0, 0, data.width, data.height]` in points.
- * @property {Array<number>} [pageOrder] - 1-based page numbers in the order
- *   the pages are written to the saved document. (#2943 modified by
- *   ngx-extended-pdf-viewer)
  * @property {boolean | "non-forms"} [flatten] - Draw visible annotation
  *   appearances into page content where possible. Keep links, file attachments
  *   and media annotations interactive. With `true`, also flatten widgets
@@ -1048,7 +1045,6 @@ class PDFDocumentProxy {
     return this._transport.getData();
   }
 
-  // #2943 modified by ngx-extended-pdf-viewer
   /**
    * @param {SaveDocumentParameters} [params] - Save parameters.
    * @returns {Promise<Uint8Array<ArrayBuffer>>} A promise that is
@@ -1058,7 +1054,6 @@ class PDFDocumentProxy {
   saveDocument(params) {
     return this._transport.saveDocument(params);
   }
-  // #2943 end of modification by ngx-extended-pdf-viewer
 
   /**
    * @typedef {object} PageInfo
@@ -2973,13 +2968,7 @@ class WorkerTransport {
       });
   }
 
-  // #2943 modified by ngx-extended-pdf-viewer
-  saveDocument({
-    printToPDF = null,
-    flatten = false,
-    intent = "print",
-    pageOrder = null,
-  } = {}) {
+  saveDocument({ printToPDF = null, flatten = false, intent = "print" } = {}) {
     if (this.annotationStorage.size <= 0 && !flatten) {
       warn(
         "saveDocument called while `annotationStorage` is empty, " +
@@ -2996,7 +2985,6 @@ class WorkerTransport {
         filename: this.#fullReader?.filename ?? null,
         flatten,
         intent: this.#getFlattenIntent(intent),
-        pageOrder, // #2943 modified by ngx-extended-pdf-viewer
       },
       transfer,
       printToPDF
