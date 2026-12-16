@@ -1913,9 +1913,12 @@ appConfig: null,
   movePage(fromPageNumber, toPageNumber) {
     const { pdfDocument } = this;
     const pagesCount = this.pdfViewer.pagesCount;
+    // A fractional page number would corrupt the PagesMapper.
     if (
       !pdfDocument ||
       fromPageNumber === toPageNumber ||
+      !Number.isInteger(fromPageNumber) ||
+      !Number.isInteger(toPageNumber) ||
       !(fromPageNumber >= 1 && fromPageNumber <= pagesCount) ||
       !(toPageNumber >= 1 && toPageNumber <= pagesCount)
     ) {
@@ -2009,6 +2012,9 @@ appConfig: null,
   // back pages the user has deleted.
   async export(options = {}) {
     const { flatten = false, intent = "print" } = options;
+    // As the download does: an annotation that is still being typed is saved,
+    // too.
+    this.pdfViewer._layerProperties.annotationEditorUIManager?.endCurrentEditing();
     if (this.pdfThumbnailViewer?.hasStructuralChanges()) {
       return this._exportWithPageChanges({ flatten, intent });
     }
