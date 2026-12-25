@@ -1844,7 +1844,54 @@ class AnnotationEditorUIManager {
     this.setEditingState(false);
   }
 
+  // #3326 modified by ngx-extended-pdf-viewer: the editor listens on `window`
+  // and `document`, so it must leave the host application's events alone.
+  // Without an <ngx-extended-pdf-viewer> around it (standalone viewer), every
+  // event belongs to the viewer, as before.
+  #ngxIsOutsideViewer(event) {
+    const host = this.#container.closest("ngx-extended-pdf-viewer");
+    const target = event.composedPath()[0];
+    return !!host && target instanceof Node && !host.contains(target);
+  }
+
+  // Keys and the clipboard: only text fields and other viewers are off limits.
+  // Shortcuts and pasting must keep working when the focus is on <body> or on a
+  // button of the application.
+  #ngxBelongsToHostApp(event) {
+    if (!this.#ngxIsOutsideViewer(event)) {
+      return false;
+    }
+    const target = event.composedPath()[0];
+    return !!(
+      target.isContentEditable ||
+      target.closest?.(
+        "ngx-extended-pdf-viewer, textarea, select, input:not(" +
+          "[type=button], [type=checkbox], [type=color], [type=file], " +
+          "[type=radio], [type=range], [type=reset], [type=submit])"
+      )
+    );
+  }
+
+  // Copy and cut also leave text alone that's selected outside the viewer.
+  #ngxIsHostAppCopy(event) {
+    if (this.#ngxBelongsToHostApp(event)) {
+      return true;
+    }
+    const host = this.#container.closest("ngx-extended-pdf-viewer");
+    const selection = document.getSelection();
+    return (
+      !!host &&
+      !!selection &&
+      !selection.isCollapsed &&
+      !host.contains(selection.anchorNode)
+    );
+  }
+  // #3326 end of modification by ngx-extended-pdf-viewer
+
   dragOver(event) {
+    if (this.#ngxIsOutsideViewer(event)) {
+      return; // #3326 modified by ngx-extended-pdf-viewer
+    }
     // #3267 modified by ngx-extended-pdf-viewer: the listener is registered on
     // `document` as soon as the manager exists, but the editor types are only
     // known once the first editor layer has been created.
@@ -1867,6 +1914,9 @@ class AnnotationEditorUIManager {
    * @param {DragEvent} event
    */
   drop(event) {
+    if (this.#ngxIsOutsideViewer(event)) {
+      return; // #3326 modified by ngx-extended-pdf-viewer
+    }
     if (!this.#editorTypes) {
       return; // #3267 modified by ngx-extended-pdf-viewer
     }
@@ -1886,6 +1936,9 @@ class AnnotationEditorUIManager {
    * @param {ClipboardEvent} event
    */
   copy(event) {
+    if (this.#ngxIsHostAppCopy(event)) {
+      return; // #3326 modified by ngx-extended-pdf-viewer
+    }
     event.preventDefault();
 
     // An editor is being edited so just commit it.
@@ -1914,6 +1967,9 @@ class AnnotationEditorUIManager {
    * @param {ClipboardEvent} event
    */
   cut(event) {
+    if (this.#ngxIsHostAppCopy(event)) {
+      return; // #3326 modified by ngx-extended-pdf-viewer
+    }
     this.copy(event);
     this.delete();
   }
@@ -1923,6 +1979,9 @@ class AnnotationEditorUIManager {
    * @param {ClipboardEvent} event
    */
   async paste(event) {
+    if (this.#ngxBelongsToHostApp(event)) {
+      return; // #3326 modified by ngx-extended-pdf-viewer
+    }
     event.preventDefault();
     const { clipboardData } = event;
     if (!this.#editorTypes) {
@@ -2080,7 +2139,8 @@ class AnnotationEditorUIManager {
     }
     if (
       this.#mode !== AnnotationEditorType.NONE &&
-      !this.isEditorHandlingKeyboard
+      !this.isEditorHandlingKeyboard &&
+      !this.#ngxBelongsToHostApp(event) // #3326 modified by ngx-extended-pdf-viewer
     ) {
       AnnotationEditorUIManager._keyboardManager.exec(this, event);
     }
