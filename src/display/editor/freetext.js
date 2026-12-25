@@ -877,6 +877,7 @@ class FreeTextEditor extends AnnotationEditor {
       };
       // #3237 end of modification by ngx-extended-pdf-viewer
     }
+    /** @type {FreeTextEditor} */
     const editor = await super.deserialize(data, parent, uiManager);
     editor.#fontSize = data.fontSize;
     editor.color = Util.makeHexColor(...data.color);

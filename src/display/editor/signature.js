@@ -486,6 +486,7 @@ class SignatureEditor extends DrawingEditor {
 
   /** @inheritdoc */
   static async deserialize(data, parent, uiManager) {
+    /** @type {SignatureEditor} */
     const editor = await super.deserialize(data, parent, uiManager);
     editor.#isExtracted = data.areContours;
     editor.description = data.accessibilityData?.alt || "";

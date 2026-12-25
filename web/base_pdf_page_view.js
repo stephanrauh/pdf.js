@@ -242,7 +242,7 @@ class BasePDFPageView extends RenderableView {
     };
     renderTask.onError = error => {
       if (error instanceof RenderingCancelledException) {
-        onCancel();
+        onCancel(error);
         this.#renderError = null;
       }
     };
@@ -264,7 +264,7 @@ class BasePDFPageView extends RenderableView {
         this.#showCanvas?.(true);
       } else {
         // Don't cover the page background with an empty canvas.
-        onCancel();
+        onCancel(e);
       }
     } finally {
       this.#renderError = error;

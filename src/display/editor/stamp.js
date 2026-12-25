@@ -822,6 +822,7 @@ class StampEditor extends AnnotationEditor {
       }
       // #3113 end of modification by ngx-extended-pdf-viewer
     }
+    /** @type {StampEditor} */
     const editor = await super.deserialize(data, parent, uiManager);
     const { bitmap, bitmapUrl, bitmapId, isSvg, accessibilityData } = data;
     if (missingCanvas) {

@@ -146,7 +146,7 @@ const LEGACY_BABEL_TARGETS = LEGACY_ENV_TARGETS.join(", ");
 
 const BABEL_COREJS_OPTS = Object.freeze({
   method: "usage-global",
-  version: "3.51.0",
+  version: "3.52.0",
   exclude: ["web.structured-clone"],
   shippedProposals: true,
 });
@@ -2388,7 +2388,12 @@ gulp.task("types", function (done) {
   console.log("### Generating TypeScript definitions using `tsc`");
   exec(
     `"node_modules/.bin/tsc" --outDir ${TYPES_DIR} --project .`,
-    function () {
+    function (err, stdout) {
+      if (err) {
+        console.log(stdout);
+        done(err);
+        return;
+      }
       exec(`"node_modules/.bin/tsc-alias" --outDir ${TYPES_DIR}`, done);
     }
   );
