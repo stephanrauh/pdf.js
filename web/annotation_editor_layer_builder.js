@@ -98,8 +98,12 @@ class AnnotationEditorLayerBuilder {
 
     const clonedViewport = viewport.clone({ dontFlip: true });
     if (this.div) {
-      this.annotationEditorLayer.update({ viewport: clonedViewport });
+      // stephanrauh/pdf.js#14 modified by ngx-extended-pdf-viewer - the eraser: a page reset hides
+      // the layer, and update() re-creates the eraser only in a visible layer. Showing it
+      // afterwards left the page without an eraser until the next mode change.
       this.show();
+      // stephanrauh/pdf.js#14 end of modification by ngx-extended-pdf-viewer
+      this.annotationEditorLayer.update({ viewport: clonedViewport });
       return;
     }
 
