@@ -63,7 +63,7 @@ import { DOMFilterFactory } from "./dom_filter_factory.js";
 import { FontLoader } from "./font_loader.js";
 import { getNetworkStream } from "display-network_stream";
 import { GlobalWorkerOptions } from "./worker_options.js";
-import { MathClamp } from "../shared/math_clamp.js";
+import { MathClamp } from "../shared/proposals.js";
 import { Metadata } from "./metadata.js";
 import { ObjectHandler } from "./object_handler.js";
 import { OptionalContentConfig } from "./optional_content_config.js";
@@ -924,13 +924,12 @@ class PDFDocumentProxy {
   }
 
   /**
-   * @param {string} id
-   *   Unique attachment identifier (required).
+   * @param {Array<string>} ids - Unique attachment identifiers (required).
    * @returns {Promise<CatalogAttachmentContent>}
    *   Promise that resolves to attachment content.
    */
-  getAttachmentContent(id) {
-    return this._transport.getAttachmentContent(id);
+  getAttachmentContent(ids) {
+    return this._transport.getAttachmentContent(ids);
   }
 
   /**
@@ -3180,14 +3179,33 @@ class WorkerTransport {
     return this.messageHandler.sendWithPromise("GetAttachments", null);
   }
 
+  async #getNestedAttachmentContent(data, ids) {
+    const subLoadingTask = getDocument({ data });
+    subLoadingTask.onPassword = this.loadingTask.onPassword;
+    try {
+      const subPdfDocument = await subLoadingTask.promise;
+      return await subPdfDocument.getAttachmentContent(ids);
+    } finally {
+      await subLoadingTask.destroy();
+    }
+  }
+
   /**
-   * @param {string} id
-   *   Unique attachment identifier (required).
+   * @param {Array<string>} ids - Unique attachment identifiers (required).
    * @returns {Promise<CatalogAttachmentContent>}
    *   Promise that resolves to attachment content.
    */
-  getAttachmentContent(id) {
-    return this.messageHandler.sendWithPromise("GetAttachmentContent", id);
+  async getAttachmentContent(ids) {
+    if (!Array.isArray(ids) || !ids.length) {
+      throw new Error("Invalid attachment identifiers.");
+    }
+    const content = await this.messageHandler.sendWithPromise(
+      "GetAttachmentContent",
+      ids[0]
+    );
+    return ids.length > 1
+      ? this.#getNestedAttachmentContent(content, ids.slice(1))
+      : content;
   }
 
   getAnnotationsByType(types, pageIndexesToSkip) {

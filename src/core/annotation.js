@@ -83,7 +83,7 @@ import { FileSpec } from "./file_spec.js";
 import { getMetrics } from "./metrics.js";
 import { getSoundFormat } from "./sound.js";
 import { JpegStream } from "./jpeg_stream.js";
-import { MathClamp } from "../shared/math_clamp.js";
+import { MathClamp } from "../shared/proposals.js";
 import { ObjectLoader } from "./object_loader.js";
 import { OperatorList } from "./operator_list.js";
 import { parseMarkedContentProps } from "./evaluator_utils.js";
@@ -1592,10 +1592,14 @@ class Annotation {
     }
     if (!(fsRef instanceof Ref)) {
       fsRef = FileSpec.pickPlatformItem(fsDict.get("EF"), /* raw = */ true);
+
+      if (!(fsRef instanceof Ref)) {
+        return undefined;
+      }
     }
-    return fsRef instanceof Ref
-      ? annotationGlobals.catalog.getAttachmentIdForAnnotation(fsRef, isSound)
-      : undefined;
+    return [
+      annotationGlobals.catalog.getAttachmentIdForAnnotation(fsRef, isSound),
+    ];
   }
 
   get width() {
@@ -5711,7 +5715,7 @@ class FileAttachmentAnnotation extends MarkupAnnotation {
 
     this.data.hasOwnCanvas = this.data.noRotate;
     this.data.noHTML = false;
-    this.data.fileId = this._getAttachmentId(
+    this.data.fileIds = this._getAttachmentId(
       fsDict,
       dict.getRaw("FS"),
       annotationGlobals
@@ -5774,7 +5778,7 @@ class MediaAnnotation extends Annotation {
   ) {
     this.data.noHTML = false;
     this.data.richMedia = {
-      fileId: this._getAttachmentId(
+      fileIds: this._getAttachmentId(
         assetDict,
         assetRef,
         annotationGlobals,
