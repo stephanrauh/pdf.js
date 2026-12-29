@@ -136,6 +136,8 @@ class PDFThumbnailView extends RenderableView {
     const existingThumbnail = container.querySelector(`.${this.renderingId}`);
     if (existingThumbnail) {
       this.div = existingThumbnail;
+      // Custom templates may lack this attribute, but selecting pages needs it.
+      this.div.setAttribute("page-number", id);
       this.imageContainer = this.div.querySelector(".thumbnailImageContainer") || this.div;
       this.image = this.div.querySelector(".thumbnailImage") || this.imageContainer.querySelector("img");
       this.checkbox = this.div.querySelector("input[type='checkbox']");
